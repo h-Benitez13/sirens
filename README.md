@@ -1,22 +1,119 @@
+<div align="center">
+
+```
+        ·       ·       ·       ·       ·
+   ╭──────────╮                  ╭──────────╮
+   │  agent   ●━━━━ set status ━●  store    │
+   ╰──────────╯                  ╰──────────╯
+        ·       ·    sirens     ·       ·
+```
+
 # sirens
 
-A terminal canvas any coding agent can draw on. Agents add nodes (labeled, with optional `file:line` anchors) and edges between them to sketch a system — flows, call graphs, architecture — as a single JSON file that can be rendered as a plain-text frame in chat. Later, selecting part of a drawing will show the agent the diff that selection points to. This first slice is just the drawing file and the one-frame render.
+**the terminal canvas any coding agent can draw on**
 
-## Commands
+Claude. Codex. Gemini. Pi. A shell script. If it can run a command, it can draw.
 
-```
-sirens new <path> --title <title>
-sirens add-node <path> --id <id> --label <label> [--file PATH] [--line N]
-sirens add-edge <path> --from <id> --to <id> --label <text> [--style call|return] [--file PATH] [--line N]
-sirens render <path>
-```
+[install](#install) · [draw](#draw) · [the board](#the-board)
 
-`render` prints the title, each node, and each edge — call edges as `from --label--> to`, return edges as `from <..label..> to` — with `(file:line)` anchors when present. A drawing holds at most 12 nodes. Failed edits never write the file.
+</div>
 
-Not in this slice: `sirens watch` (live rataflow rendering), `sirens mcp` (running as an MCP server), and `sirens install` (agent config registration). They exit with code 2 and a clear message.
-
-## Install from source
+sirens is a drawing your agent writes, and a board you open in the terminal. Nodes are the actors. Edges are the steps. A node can point at a file and a line. The canvas is [rataflow](https://github.com/furkankly/rataflow): a dotted board, handles, step edges, a minimap. Not a desktop app. Not a Mermaid renderer. Not a pane manager.
 
 ```
+  Login flow
+
+  Nodes:
+    form — Login form
+    api — Auth API
+
+  Edges:
+    form --POST /login--> api
+    api <..invalid..> form
+```
+
+That text frame is what shows up in the agent's own chat. The board is the same file, opened beside it.
+
+## Install
+
+You need Rust.
+
+```bash
+cargo install --git https://github.com/h-Benitez13/sirens
+```
+
+Or from a checkout:
+
+```bash
 cargo install --path .
 ```
+
+`sirens` lands on your PATH. There is no account, no desktop app, and no Node package. The npm name `sirens` is someone else's.
+
+## Draw
+
+From any directory, including a Pi, Claude, or Codex session:
+
+```bash
+sirens new drawings/flow.json --title "Login flow"
+sirens add-node drawings/flow.json --id form --label "Login form" --file src/login.ts --line 12
+sirens add-node drawings/flow.json --id api --label "Auth API" --file src/auth.ts --line 40
+sirens add-edge drawings/flow.json --from form --to api --label "POST /login"
+sirens add-edge drawings/flow.json --from api --to form --label "invalid" --style return
+sirens render drawings/flow.json
+```
+
+`render` prints one frame and exits. That is the command an agent should run inside its own session. It does not take over the terminal.
+
+Tell the agent this, until the skill exists:
+
+> Use the `sirens` CLI. Do not paste Mermaid. Write a drawing in this repo. Pass `--file` and `--line` when you can tie a node to code. Run `sirens render`. Do not run `sirens watch`.
+
+## The board
+
+```bash
+sirens watch drawings/flow.json
+```
+
+This opens the canvas in the terminal you started it in. `q` quits. `f` fits the graph. Drag empty space to pan.
+
+sirens does not create a pane. It does not know Herdr, tmux, or iTerm. If you want the board and the chat at the same time, run `watch` in a second terminal. The host does that. sirens just draws.
+
+A repo is not required. A JSON file is the whole drawing. `--file` and `--line` are how a node points at code. Missing anchors do not block the canvas. They mean the drawing is not tied to a checkout yet.
+
+## What an agent writes
+
+```json
+{
+  "title": "Login flow",
+  "nodes": [
+    { "id": "form", "label": "Login form", "file": "src/login.ts", "line": 12 }
+  ],
+  "edges": [
+    { "from": "form", "to": "api", "label": "POST /login", "style": "call" }
+  ]
+}
+```
+
+`style` is `call` or `return`. A drawing holds 12 nodes. A bad edit does not write the file.
+
+## Not yet
+
+These commands exist so the surface is stable. They exit 2 and say so.
+
+| command | what it will be |
+| --- | --- |
+| `sirens mcp` | the same program, as tools an agent can call |
+| `sirens install` | register those tools with the agents already on the machine |
+
+Selecting an edge and seeing the diff for that line is the next slice. The file already has the hook: `file` and `line`.
+
+## Why it looks like this
+
+Agents explain systems by pasting a diagram into chat. The diagram dies with the scrollback, and it does not point at the code. sirens keeps the drawing in a file next to the checkout. The text frame is for the agent session. The board is for you. Same file. No second app.
+
+The blue on a selected edge, and the dotted return, are the only opinions about ink. The rest of the chrome belongs to rataflow. We did not invent another canvas.
+
+## License
+
+MIT.

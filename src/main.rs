@@ -1,3 +1,5 @@
+mod canvas;
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -16,7 +18,7 @@ struct Node {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Edge {
+pub(crate) struct Edge {
     from: String,
     to: String,
     #[serde(default)]
@@ -31,7 +33,7 @@ struct Edge {
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
-enum Style {
+pub(crate) enum Style {
     #[default]
     Call,
     Return,
@@ -148,6 +150,33 @@ fn render(drawing: &Drawing) -> String {
     out
 }
 
+fn has_anchor(drawing: &Drawing) -> bool {
+    drawing
+        .nodes
+        .iter()
+        .any(|node| node.file.is_some() || node.line.is_some())
+        || drawing
+            .edges
+            .iter()
+            .any(|edge| edge.file.is_some() || edge.line.is_some())
+}
+
+/// Why `render` printed a text list. The program does not search for a repo
+/// and does not attempt the canvas. Say that, or the text frame looks like a
+/// silent fallback.
+fn explain_render(drawing: &Drawing) -> String {
+    let mut note = String::from(
+        "note: this is the text frame. the canvas is `sirens watch <file>`.\n",
+    );
+    if !has_anchor(drawing) {
+        note.push_str(
+            "  this drawing has no file:line, so it is not tied to a checkout.\n  \
+             that does not block the canvas.\n",
+        );
+    }
+    note
+}
+
 fn location(file: Option<&str>, line: Option<u32>) -> Option<String> {
     match (file, line) {
         (Some(f), Some(l)) => Some(format!("{}:{}", f, l)),
@@ -225,7 +254,7 @@ enum Command {
         /// Path of the drawing file
         path: PathBuf,
     },
-    /// Live rendering in the terminal (not in this slice)
+    /// Open the drawing as a rataflow canvas in this terminal
     Watch {
         /// Path of the drawing file
         path: PathBuf,
@@ -313,13 +342,14 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::Render { path } => {
             let drawing = load(&path)?;
+            eprint!("{}", explain_render(&drawing));
             print!("{}", render(&drawing));
             Ok(0)
         }
-        // TODO: live rataflow rendering (a continuously updated frame)
-        Command::Watch { .. } => {
-            eprintln!("watch is not implemented yet");
-            Ok(2)
+        Command::Watch { path } => {
+            let drawing = load(&path)?;
+            canvas::open(&drawing)?;
+            Ok(0)
         }
         // TODO: MCP server for agent tool registration
         Command::Mcp => {
@@ -418,6 +448,22 @@ mod tests {
         let drawing = load(&path).unwrap();
         let fixture = include_str!("../tests/fixture.txt");
         assert_eq!(render(&drawing), fixture);
+        let note = explain_render(&drawing);
+        assert!(note.contains("the canvas is `sirens watch <file>`"));
+        assert!(!note.contains("not tied to a checkout"));
+    }
+
+    #[test]
+    fn render_explains_when_the_drawing_has_no_repo_anchor() {
+        let drawing = Drawing {
+            title: "Login flow".to_string(),
+            nodes: vec![node("form", "Login form")],
+            edges: vec![],
+        };
+        let note = explain_render(&drawing);
+        assert!(note.contains("sirens watch"));
+        assert!(note.contains("not tied to a checkout"));
+        assert!(note.contains("does not block the canvas"));
     }
 
     #[test]
