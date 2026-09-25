@@ -1,0 +1,9 @@
+Order status
+
+Nodes:
+  api — API (order.ts:12)
+  store — Store
+
+Edges:
+  api --set status--> store (order.ts:12)
+  store <..order..> api
