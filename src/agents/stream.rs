@@ -3,10 +3,12 @@
 //! arrives or a coalesced read comes due.
 
 use super::events::{classify, Coalescer, Kind, TYPES};
+use super::interactions::Interaction;
 use super::model::Agent;
 use super::tuios::Tuios;
 use super::Source;
 use crossterm::event::Event;
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +22,8 @@ pub enum Msg {
     Input(Event),
     /// A fresh `list-agents`, or why it could not be read.
     Agents(Result<Vec<Agent>, String>),
+    /// Recent messages from one or more mail rings, or why one could not be read.
+    Mail(Result<Vec<Interaction>, String>),
     Link(Link),
 }
 
@@ -50,8 +54,11 @@ impl Timing {
 
 /// What the reader tells the loader.
 enum Sig {
-    /// Something may have changed: read after a quiet moment.
-    Change,
+    /// Something may have changed: read after a quiet moment. Carries the session whose mail
+    /// ring to look at too, for an `agent-state` (an ask makes no event of its own).
+    Change(Option<String>),
+    /// A message arrived in this session: read its ring after a quiet moment.
+    Mail(String),
     /// Events may have been missed: read now.
     Resync,
     Up,
@@ -136,7 +143,10 @@ fn read_loop(tuios: Tuios, sig: Sender<Sig>, stop: Arc<AtomicBool>, slot: Arc<Mu
                     }
                 }
                 Kind::Change => {
-                    let _ = sig.send(Sig::Change);
+                    let _ = sig.send(Sig::Change(l.ring));
+                }
+                Kind::Mail(session) => {
+                    let _ = sig.send(Sig::Mail(session));
                 }
                 Kind::Gap => {
                     let _ = sig.send(Sig::Resync);
@@ -165,8 +175,18 @@ fn read_loop(tuios: Tuios, sig: Sender<Sig>, stop: Arc<AtomicBool>, slot: Arc<Mu
     }
 }
 
+/// Rings are read this deep at start-up and after a gap, and this deep when one session saw news.
+const RING_FULL: usize = 256;
+const RING_STEADY: usize = 50;
+
 fn load_loop(source: Source, sig: std::sync::mpsc::Receiver<Sig>, tx: Sender<Msg>, t: Timing) {
     let mut co = Coalescer::new(t.quiet, t.cap);
+    // What the next coalesced read has to cover.
+    let mut agents_dirty = false;
+    let mut full = false;
+    let mut dirty: BTreeSet<String> = BTreeSet::new();
+    // Sessions seen in the last good `list-agents`: a ring of a closed session is not read.
+    let mut known: Vec<String> = Vec::new();
     loop {
         // Sleep until a signal arrives or the coalesced read is due. With nothing pending that is
         // "until a signal arrives": no timer, no polling.
@@ -175,8 +195,20 @@ fn load_loop(source: Source, sig: std::sync::mpsc::Receiver<Sig>, tx: Sender<Msg
             None => sig.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match received {
-            Ok(Sig::Change) => co.note(Instant::now()),
-            Ok(Sig::Resync) => co.now(Instant::now()),
+            Ok(Sig::Change(ring)) => {
+                co.note(Instant::now());
+                agents_dirty = true;
+                dirty.extend(ring);
+            }
+            Ok(Sig::Mail(session)) => {
+                co.note(Instant::now());
+                dirty.insert(session);
+            }
+            Ok(Sig::Resync) => {
+                co.now(Instant::now());
+                agents_dirty = true;
+                full = true;
+            }
             Ok(Sig::Up) => {
                 if tx.send(Msg::Link(Link::Live)).is_err() {
                     return;
@@ -190,11 +222,40 @@ fn load_loop(source: Source, sig: std::sync::mpsc::Receiver<Sig>, tx: Sender<Msg
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        if co.take_if_due(Instant::now()) {
+        if !co.take_if_due(Instant::now()) {
+            continue;
+        }
+        if std::mem::take(&mut agents_dirty) {
             let agents = source.load().map_err(|e| format!("{e:#}"));
+            if let Ok(list) = &agents {
+                known = list.iter().map(|a| a.key.session.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+            } else {
+                full = false; // nothing to expand; the sessions asked for by name still get read
+            }
             if tx.send(Msg::Agents(agents)).is_err() {
                 return;
             }
+        }
+        let (sessions, limit): (Vec<String>, usize) = if std::mem::take(&mut full) {
+            dirty.clear();
+            (known.clone(), RING_FULL)
+        } else {
+            let names = std::mem::take(&mut dirty);
+            (names.into_iter().filter(|s| known.is_empty() || known.contains(s)).collect(), RING_STEADY)
+        };
+        let mut batch: Vec<Interaction> = Vec::new();
+        for s in sessions {
+            match source.read_ring(&s, limit) {
+                Ok(v) => batch.extend(v),
+                Err(e) => {
+                    if tx.send(Msg::Mail(Err(format!("{e:#}")))).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        if !batch.is_empty() && tx.send(Msg::Mail(Ok(batch))).is_err() {
+            return;
         }
     }
 }
@@ -232,6 +293,8 @@ mod tests {
 D="{dir}"
 case "$1" in
   list-agents) echo x >> "$D/reads"; cat "{fixture}" ;;
+  read-agent-messages) echo "$@" >> "$D/rings"
+    if [ -f "$D/ring.json" ]; then cat "$D/ring.json"; else echo '{{"messages":[]}}'; fi ;;
   subscribe)
     n=$(( $(cat "$D/conn" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/conn"
     echo "$@" > "$D/args.$n"; echo $$ > "$D/pid.$n"
@@ -264,6 +327,17 @@ esac
 
         fn reads(&self) -> usize {
             fs::read_to_string(self.dir.join("reads")).map_or(0, |s| s.lines().count())
+        }
+
+        /// The arguments of every ring read, one per line.
+        fn rings(&self) -> Vec<String> {
+            fs::read_to_string(self.dir.join("rings")).map_or(Vec::new(), |s| s.lines().map(str::to_string).collect())
+        }
+
+        fn with_ring(self) -> Fake {
+            let ring = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ring_fixture.json");
+            fs::copy(ring, self.dir.join("ring.json")).unwrap();
+            self
         }
 
         fn args(&self, n: usize) -> String {
@@ -300,6 +374,9 @@ esac
     fn agent_reads(msgs: &[Msg]) -> usize {
         msgs.iter().filter(|m| matches!(m, Msg::Agents(Ok(a)) if a.len() == 17)).count()
     }
+
+    /// Distinct sessions in tests/agents_fixture.json.
+    const SESSIONS: usize = 6;
 
     const ACK: &str = r#"{"boot_id":"b1","seq":100,"type":"subscribed"}"#;
 
@@ -403,5 +480,61 @@ esac
         drop(s);
         thread::sleep(Duration::from_millis(300));
         assert!(!alive(&pid), "child {pid} still running");
+    }
+
+    fn mail(session: &str, seq: u64) -> String {
+        format!(r#"{{"boot_id":"b1","seq":{seq},"type":"agent-message","session":"{session}","window":"w"}}"#)
+    }
+
+    fn mail_batches(msgs: &[Msg]) -> usize {
+        msgs.iter().filter(|m| matches!(m, Msg::Mail(Ok(v)) if !v.is_empty())).count()
+    }
+
+    #[test]
+    fn start_up_reads_every_sessions_ring_once_at_full_depth() {
+        let fake = Fake::new("ringstart", &[&format!("{ACK}\n")]).with_ring();
+        let (tx, rx) = channel();
+        let _s = start(fake.tuios(), fake.source(), tx, FAST);
+        let msgs = drain(&rx, Duration::from_millis(900));
+        let rings = fake.rings();
+        assert_eq!(rings.len(), SESSIONS, "{rings:?}");
+        assert!(rings.iter().all(|r| r.contains("--limit 256") && r.contains("--json") && !r.contains(" -w ")), "{rings:?}");
+        assert_eq!(mail_batches(&msgs), 1, "all rings arrive as one batch");
+    }
+
+    #[test]
+    fn a_burst_of_mail_events_reads_only_that_sessions_ring_once() {
+        let burst: String = (101..121).map(|s| mail("alpha", s) + "\n").collect();
+        let fake = Fake::new("ringburst", &[&format!("{ACK}\nsleep 0.5\n{burst}")]).with_ring();
+        let (tx, rx) = channel();
+        let _s = start(fake.tuios(), fake.source(), tx, FAST);
+        drain(&rx, Duration::from_millis(1400));
+        let rings = fake.rings();
+        let steady: Vec<_> = rings.iter().filter(|r| r.contains("--limit 50")).collect();
+        assert_eq!(steady.len(), 1, "{rings:?}");
+        assert!(steady[0].contains("-s alpha"), "{steady:?}");
+        assert_eq!(fake.reads(), 1, "mail does not re-read list-agents");
+    }
+
+    #[test]
+    fn an_agent_state_event_also_looks_at_its_sessions_ring_to_catch_asks() {
+        let fake = Fake::new("ringask", &[&format!("{ACK}\nsleep 0.5\n{}\n", change(101))]).with_ring();
+        let (tx, rx) = channel();
+        let _s = start(fake.tuios(), fake.source(), tx, FAST);
+        drain(&rx, Duration::from_millis(1300));
+        let steady: Vec<_> = fake.rings().into_iter().filter(|r| r.contains("--limit 50")).collect();
+        assert_eq!(steady.len(), 1, "{steady:?}");
+        assert!(steady[0].contains("-s alpha"));
+        assert_eq!(fake.reads(), 2, "and the agent list is re-read as before");
+    }
+
+    #[test]
+    fn noise_reads_no_rings_beyond_start_up() {
+        let noise = r#"{"boot_id":"b1","seq":101,"type":"agent-activity","entry":{"kind":"tool","tool":"Bash"}}"#;
+        let fake = Fake::new("ringnoise", &[&format!("{ACK}\nsleep 0.3\n{noise}\n{noise}\n")]).with_ring();
+        let (tx, rx) = channel();
+        let _s = start(fake.tuios(), fake.source(), tx, FAST);
+        drain(&rx, Duration::from_millis(900));
+        assert_eq!(fake.rings().len(), SESSIONS);
     }
 }

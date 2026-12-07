@@ -3,6 +3,7 @@
 //! Lines are drawn from a direction mask per cell (N=1, E=2, S=4, W=8), so two edges that
 //! meet or cross merge into the right box-drawing glyph instead of overdrawing each other.
 
+use super::interactions::MailKind;
 use super::layout::{session_title, Kind, Layout, Node, Rect as LRect};
 use super::model::State;
 use super::stream::Link;
@@ -60,6 +61,33 @@ pub fn summary(l: &Layout) -> Summary {
 /// Rows used by chrome: top bar, three detail rows, hint bar. The map gets the rest.
 pub const CHROME: u16 = 5;
 
+/// Rows the interaction feed adds above the hint bar: a header and seven entries.
+pub const FEED_ROWS: u16 = 8;
+/// Entries the feed shows.
+pub const FEED_ENTRIES: usize = (FEED_ROWS - 1) as usize;
+/// Below this many terminal rows the feed hides itself so the map keeps room.
+pub const FEED_MIN_HEIGHT: u16 = 36;
+
+/// Chrome rows with or without the feed.
+pub fn chrome(feed: bool) -> u16 {
+    CHROME + if feed { FEED_ROWS } else { 0 }
+}
+
+/// One line of the feed. Built from metadata only: no message text exists to put in here.
+pub struct FeedRow {
+    pub age: String,
+    pub from: String,
+    pub to: String,
+    pub kind: MailKind,
+    pub proven: bool,
+    pub from_gone: bool,
+    pub to_gone: bool,
+    /// The line for it is still drawn on the map.
+    pub on_map: bool,
+    /// An end of it is the selected card.
+    pub hot: bool,
+}
+
 pub const BUTTON: &str = "[ ↵ jump to pane ]";
 
 /// Everything that changes between frames, besides the layout.
@@ -73,28 +101,36 @@ pub struct View<'a> {
     pub flash: &'a [usize],
     pub link: Link,
     pub hint: &'a str,
+    /// The feed, newest first. `None` hides the panel (and its rows go back to the map).
+    pub feed: Option<&'a [FeedRow]>,
 }
 
 impl<'a> View<'a> {
     /// A still frame: nothing selected, nothing flashing, a saved snapshot.
     pub fn plain(hint: &'a str) -> View<'a> {
-        View { scroll: 0, sel: None, detail: None, flash: &[], link: Link::Static, hint }
+        View { scroll: 0, sel: None, detail: None, flash: &[], link: Link::Static, hint, feed: None }
     }
 }
 
 /// Where the jump button sits on screen (column, row, width) for a given screen size.
-pub fn button_at(width: u16, height: u16) -> (u16, u16, u16) {
+pub fn button_at(width: u16, height: u16, chrome: u16) -> (u16, u16, u16) {
     let w = BUTTON.chars().count() as u16;
-    (width.saturating_sub(w + 2), height.saturating_sub(CHROME) + 2, w)
+    (width.saturating_sub(w + 2), height.saturating_sub(chrome) + 2, w)
+}
+
+/// The screen row of the feed's header, for a screen `height` rows tall.
+pub fn feed_top(height: u16) -> u16 {
+    height.saturating_sub(1 + FEED_ROWS)
 }
 
 /// Draw the whole screen: a top bar, the map scrolled by `view.scroll`, a detail panel
 /// and a hint bar.
 pub fn draw(buf: &mut Buffer, area: Rect, l: &Layout, view: &View) {
-    if area.height <= CHROME || area.width < 10 {
+    let chrome = chrome(view.feed.is_some());
+    if area.height <= chrome || area.width < 10 {
         return;
     }
-    let map = Rect { x: area.x, y: area.y + 1, width: area.width, height: area.height - CHROME };
+    let map = Rect { x: area.x, y: area.y + 1, width: area.width, height: area.height - chrome };
     let mut c = Canvas { buf, map, scroll: view.scroll };
 
     for s in &l.sessions {
@@ -107,13 +143,16 @@ pub fn draw(buf: &mut Buffer, area: Rect, l: &Layout, view: &View) {
     }
 
     top_bar(c.buf, area, l, view.link);
-    detail(c.buf, area, l, view);
+    detail(c.buf, area, l, view, chrome);
+    if let Some(rows) = view.feed {
+        feed(c.buf, area, rows);
+    }
     let bar = Rect { y: area.y + area.height - 1, height: 1, ..area };
     put_str(c.buf, bar, 1, 0, &clip(view.hint, area.width as usize - 2), DIM, false);
 }
 
-fn detail(buf: &mut Buffer, area: Rect, l: &Layout, view: &View) {
-    let top = area.y + area.height - CHROME + 1;
+fn detail(buf: &mut Buffer, area: Rect, l: &Layout, view: &View, chrome: u16) {
+    let top = area.y + area.height - chrome + 1;
     let row = |y| Rect { y: top + y, height: 1, ..area };
     put_str(buf, row(0), 0, 0, &"─".repeat(area.width as usize), FAINT, false);
     let (Some(i), Some((head, info))) = (view.sel, view.detail.as_ref()) else {
@@ -123,9 +162,44 @@ fn detail(buf: &mut Buffer, area: Rect, l: &Layout, view: &View) {
     let color = state_color(&l.nodes[i].state);
     put_str(buf, row(1), 1, 0, "▌", color, false);
     put_str(buf, row(1), 3, 0, &clip(head, area.width as usize - BUTTON.chars().count() - 8), TEXT, false);
-    let (bx, _, _) = button_at(area.width, area.height);
+    let (bx, _, _) = button_at(area.width, area.height, chrome);
     put_str(buf, row(1), bx, 0, BUTTON, WORKING, false);
     put_str(buf, row(2), 3, 0, &clip(info, area.width as usize - 4), DIM, false);
+}
+
+/// The interaction feed: a header, then up to seven entries, newest first.
+fn feed(buf: &mut Buffer, area: Rect, rows: &[FeedRow]) {
+    let top = area.y + feed_top(area.height);
+    let row = |y| Rect { y: top + y, height: 1, ..area };
+    let w = area.width as usize;
+    let head = "RECENT INTERACTION";
+    put_str(buf, row(0), 1, 0, head, HI, true);
+    let note = "metadata only, message bodies are never read · delegate, fan and send-keys leave no trace";
+    put_str(buf, row(0), 2 + head.len() as u16, 0, &clip(note, w.saturating_sub(head.len() + 4)), FAINT, false);
+    if rows.is_empty() {
+        put_str(buf, row(1), 2, 0, "no messages yet", FAINT, false);
+    }
+    // Fixed columns on the right keep the names the only part that gets clipped.
+    let right = 17usize;
+    for (i, r) in rows.iter().take(FEED_ENTRIES).enumerate() {
+        let y = 1 + i as u16;
+        let base = if r.hot { TEXT } else { DIM };
+        put_str(buf, row(y), 1, 0, &format!("{:>8}", r.age), if r.hot { HI } else { FAINT }, false);
+        let (tag, tag_color) = match r.kind {
+            MailKind::Ask => ("ask", WORKING),
+            MailKind::Message => ("msg", base),
+        };
+        put_str(buf, row(y), 11, 0, tag, tag_color, r.kind == MailKind::Ask);
+        let name = |n: &str, gone: bool| if gone { format!("{n} (gone)") } else { n.to_string() };
+        let who = format!("{} → {}", name(&r.from, r.from_gone), name(&r.to, r.to_gone));
+        let room = w.saturating_sub(16 + right);
+        let color = if r.from_gone || r.to_gone { FAINT } else { base };
+        put_str(buf, row(y), 15, 0, &clip(&who, room), color, r.hot);
+        let x = (w.saturating_sub(right)) as u16;
+        put_str(buf, row(y), x, 0, if r.proven { "proven" } else { "claimed" }, if r.proven { DIM } else { WORKING }, false);
+        let (map, mc) = if r.on_map { ("● on map", DONE) } else { ("○ faded", FAINT) };
+        put_str(buf, row(y), x + 8, 0, map, mc, false);
+    }
 }
 
 fn top_bar(buf: &mut Buffer, area: Rect, l: &Layout, link: Link) {
@@ -385,7 +459,7 @@ mod tests {
         let area = Rect::new(0, 0, cols, l.height + CHROME);
         let mut buf = Buffer::empty(area);
         let detail = sel.map(|_| ("● picked".to_string(), "info line".to_string()));
-        draw(&mut buf, area, &l, &View { scroll: 0, sel, detail, flash: &[], link: Link::Static, hint: "q quit" });
+        draw(&mut buf, area, &l, &View { scroll: 0, sel, detail, flash: &[], link: Link::Static, hint: "q quit", feed: None });
         to_text(&buf)
     }
 
@@ -408,7 +482,7 @@ mod tests {
         let l = layout(&parse(FIXTURE).unwrap(), 118);
         let (w, h) = (118, l.height + CHROME);
         let t = frame_with(118, Some(0));
-        let (bx, by, bw) = button_at(w, h);
+        let (bx, by, bw) = button_at(w, h, CHROME);
         let row: Vec<char> = t.lines().nth(by as usize).unwrap().chars().collect();
         let got: String = row[bx as usize..(bx + bw) as usize].iter().collect();
         assert_eq!(got, BUTTON);
@@ -421,7 +495,7 @@ mod tests {
         let area = Rect::new(0, 0, 118, l.height + CHROME);
         let mut buf = Buffer::empty(area);
         let detail = Some(("a\nb".to_string(), "c\td".to_string()));
-        draw(&mut buf, area, &l, &View { scroll: 0, sel: Some(0), detail, flash: &[0], link: Link::Live, hint: "x\ny" });
+        draw(&mut buf, area, &l, &View { scroll: 0, sel: Some(0), detail, flash: &[0], link: Link::Live, hint: "x\ny", feed: None });
         assert!(to_text(&buf).contains("two lines"));
     }
 

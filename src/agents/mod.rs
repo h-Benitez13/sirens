@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod events;
+pub mod interactions;
 pub mod layout;
 pub mod model;
 pub mod render;
@@ -47,18 +48,37 @@ impl Source {
     }
 }
 
-/// Print one frame as plain text and exit. No terminal needed.
-pub fn once(source: &Source, width: u16) -> Result<()> {
+impl Source {
+    /// One session's recent messages. A saved file has no mail ring.
+    pub fn read_ring(&self, session: &str, limit: usize) -> Result<Vec<interactions::Interaction>> {
+        match self {
+            Source::Tuios(t) => interactions::parse_ring(&t.read_ring(session, limit)?),
+            Source::File(_) => Ok(Vec::new()),
+        }
+    }
+}
+
+/// Print one frame as plain text and exit. No terminal needed. With a mail file the feed is
+/// drawn too, as it would look a second after the newest message in it.
+pub fn once(source: &Source, width: u16, mail: Option<&std::path::Path>) -> Result<()> {
     let agents = source.load()?;
-    let l = layout::layout(&agents, width);
-    let area = Rect::new(0, 0, width, l.height + render::CHROME);
+    let mut app = App::new(agents, false, None);
+    let l = app.layout(width);
+    if let Some(path) = mail {
+        let json = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+        app.add_interactions(interactions::parse_ring(&json)?);
+        app.now_ns = app.interactions().last().map_or(0, |i| i.sent_at) + 1_000_000_000;
+    }
+    let feed = mail.map(|_| app.feed());
+    let area = Rect::new(0, 0, width, l.height + render::chrome(feed.is_some()));
     let mut buf = Buffer::empty(area);
-    render::draw(&mut buf, area, &l, &render::View::plain(""));
+    let view = render::View { feed: feed.as_deref(), ..render::View::plain("") };
+    render::draw(&mut buf, area, &l, &view);
     print!("{}", render::to_text(&buf));
     Ok(())
 }
 
-const HINT: &str = "↑↓←→ move   Tab next   n needs you   Enter or click selected: jump to pane   PgUp PgDn scroll   r refresh   q quit";
+const HINT: &str = "↑↓←→ move   Tab next   n needs you   Enter or click selected: jump   i lines   f feed   PgUp PgDn scroll   r refresh   q quit";
 const WHEEL: u16 = 3;
 /// Wake up this often with nothing to do, only so a message or a flash can expire on screen.
 const IDLE_REDRAW: Duration = Duration::from_millis(250);
@@ -90,6 +110,8 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
     }
 
     let mut app = App::new(Vec::new(), debug_clicks, std::env::var("TUIOS_SESSION").ok().filter(|s| !s.is_empty()));
+    app.show_feed = true;
+    app.now_ns = unix_ns();
     let width = terminal.size()?.width;
     match source.load() {
         Ok(a) => app.set_agents(a, width),
@@ -109,15 +131,25 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
     let mut redraw = true;
     loop {
         let size = terminal.size()?;
+        app.now_ns = unix_ns();
         let l = app.layout(size.width);
-        app.scroll = app.scroll.min(App::max_scroll(&l, size.height));
+        app.scroll = app.scroll.min(app.max_scroll(&l, size.height));
         if redraw {
             let (sel, detail, flash) = (app.index(&l), app.detail(&l), app.flashing(&l));
             let (scroll, link) = (app.scroll, app.link);
             let hint = app.message().unwrap_or(HINT).to_string();
+            let feed = app.feed_visible(size.height).then(|| app.feed());
             terminal.draw(|f| {
                 let area = f.area();
-                let view = render::View { scroll, sel, detail, flash: &flash, link, hint: &hint };
+                let view = render::View {
+                    scroll,
+                    sel,
+                    detail,
+                    flash: &flash,
+                    link,
+                    hint: &hint,
+                    feed: feed.as_deref(),
+                };
                 render::draw(f.buffer_mut(), area, &l, &view);
             })?;
         }
@@ -128,13 +160,17 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        let page = App::page(size.height);
+        let page = app.page(size.height);
         let mut action = Action::None;
         match msg {
             Msg::Link(link) => app.link = link,
             Msg::Agents(Ok(agents)) => app.set_agents(agents, size.width),
             // Keep the last good map on screen and say what failed.
             Msg::Agents(Err(e)) => app.say(format!("refresh failed: {e}"), Some(Duration::from_secs(8))),
+            Msg::Mail(Ok(v)) => {
+                app.add_interactions(v);
+            }
+            Msg::Mail(Err(e)) => app.say(format!("mail read failed: {e}"), Some(Duration::from_secs(8))),
             Msg::Input(Event::Key(k)) if k.kind == KeyEventKind::Press => match k.code {
                 KeyCode::Char('q') => break,
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break,
@@ -153,6 +189,8 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
                 KeyCode::Tab => app.tab(&l, false),
                 KeyCode::BackTab => app.tab(&l, true),
                 KeyCode::Char('n') => app.next_needs(&l),
+                KeyCode::Char('i') => app.show_lines = !app.show_lines,
+                KeyCode::Char('f') => app.show_feed = !app.show_feed,
                 KeyCode::Enter => action = app.jump(&l),
                 KeyCode::PageDown => app.scroll = app.scroll.saturating_add(page),
                 KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(page),
@@ -178,6 +216,13 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
         }
     }
     Ok(())
+}
+
+/// Unix time in nanoseconds, the unit tuios stamps mail with.
+fn unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 fn run_jump(tuios: &Tuios, app: &App, key: &model::Key) -> Result<()> {
