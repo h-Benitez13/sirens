@@ -358,10 +358,7 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Command::Agents { file, once, debug_clicks, width } => {
-            let source = match file {
-                Some(path) => agents::Source::File(path),
-                None => agents::Source::Tuios,
-            };
+            let source = agents::Source::new(file);
             if once {
                 agents::once(&source, width)?;
             } else {

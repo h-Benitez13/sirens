@@ -1,10 +1,15 @@
 //! State and decisions for the live map: what is selected, where a click lands, what a
 //! jump runs. No terminal I/O here, so all of it is tested without a TTY.
 
-use super::layout::{layout, Kind, Layout, Node};
+use super::layout::{layout_ranked, Kind, Layout, Node, Ranks};
 use super::model::{Agent, Key, State};
 use super::render::{button_at, CHROME};
+use super::stream::Link;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+/// How long a changed card stays highlighted.
+const FLASH: Duration = Duration::from_millis(1500);
 
 pub type NodeId = (Key, Option<String>);
 
@@ -39,15 +44,35 @@ pub struct App {
     /// The tuios session this process runs in, from `TUIOS_SESSION`. Decides whether a jump
     /// also has to switch the person's screen to another session.
     pub current_session: Option<String>,
+    pub link: Link,
+    /// First-seen order of agents and sessions. The layout places by it, so a new agent goes
+    /// after the ones already on screen.
+    ranks: Ranks,
+    next_rank: usize,
+    /// False until the first list arrives. The first list is not a change, so nothing flashes.
+    loaded: bool,
+    flash: HashMap<NodeId, Instant>,
 }
 
 impl App {
     pub fn new(agents: Vec<Agent>, debug_clicks: bool, current_session: Option<String>) -> App {
-        App { agents, sel: None, scroll: 0, status: None, debug_clicks, current_session }
+        App {
+            agents,
+            sel: None,
+            scroll: 0,
+            status: None,
+            debug_clicks,
+            current_session,
+            link: Link::Live,
+            ranks: Ranks::default(),
+            next_rank: 0,
+            loaded: false,
+            flash: HashMap::new(),
+        }
     }
 
     pub fn layout(&self, width: u16) -> Layout {
-        layout(&self.agents, width)
+        layout_ranked(&self.agents, width, &self.ranks)
     }
 
     pub fn say(&mut self, text: impl Into<String>, lasts: Option<Duration>) {
@@ -64,13 +89,57 @@ impl App {
         self.status.as_ref().map(|s| s.text.as_str())
     }
 
-    /// Replace the agent list. The selection stays on the same node if it still exists.
+    /// Replace the agent list. The selection stays on the same node if it still exists. Agents
+    /// and sessions seen for the first time are ranked after the ones already known, and cards
+    /// that are new or changed flash.
     pub fn set_agents(&mut self, agents: Vec<Agent>, width: u16) {
+        let now = Instant::now();
+        let old: HashMap<&Key, &Agent> = self.agents.iter().map(|a| (&a.key, a)).collect();
+
+        if self.loaded {
+            for a in &agents {
+                match old.get(&a.key) {
+                    None => {
+                        self.flash.insert((a.key.clone(), None), now + FLASH);
+                    }
+                    Some(was) => {
+                        if signature(was) != signature(a) {
+                            self.flash.insert((a.key.clone(), None), now + FLASH);
+                        }
+                        let known: Vec<&str> = was.running_subagents().map(|s| s.id.as_str()).collect();
+                        for s in a.running_subagents().filter(|s| !known.contains(&s.id.as_str())) {
+                            self.flash.insert((a.key.clone(), Some(s.id.clone())), now + FLASH);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rank newcomers in window-id order within this list, after everything already ranked.
+        let mut fresh: Vec<&Agent> = agents.iter().filter(|a| !self.ranks.agents.contains_key(&a.key)).collect();
+        fresh.sort_by(|a, b| (&a.key.session, &a.key.window).cmp(&(&b.key.session, &b.key.window)));
+        for a in fresh {
+            self.ranks.sessions.entry(a.key.session.clone()).or_insert_with(|| {
+                self.next_rank += 1;
+                self.next_rank
+            });
+            self.next_rank += 1;
+            self.ranks.agents.insert(a.key.clone(), self.next_rank);
+        }
+
         self.agents = agents;
+        self.loaded = true;
         let l = self.layout(width);
         if self.index(&l).is_none() {
             self.sel = None;
         }
+    }
+
+    /// Indexes of the nodes that are flashing. Drops the ones that have run out.
+    pub fn flashing(&mut self, l: &Layout) -> Vec<usize> {
+        let now = Instant::now();
+        self.flash.retain(|_, until| *until > now);
+        l.nodes.iter().enumerate().filter(|(_, n)| self.flash.contains_key(&n.id())).map(|(i, _)| i).collect()
     }
 
     pub fn index(&self, l: &Layout) -> Option<usize> {
@@ -222,6 +291,12 @@ impl App {
             }
         })
     }
+}
+
+/// What a card shows about an agent. A different signature means the card changed.
+fn signature(a: &Agent) -> String {
+    let running: Vec<&str> = a.running_subagents().map(|s| s.id.as_str()).collect();
+    format!("{}|{}|{}|{}", a.name, a.state.label(), running.join(","), a.finished_subagents())
 }
 
 /// The nearest node in a direction. A row of text is about twice as tall as a column is wide,
@@ -463,6 +538,99 @@ mod tests {
         let (mut a, _) = app();
         a.say("jump failed: focus-window failed: session alpha not found.\n  Fix: run 'tuios list-sessions'.\n", None);
         assert_eq!(a.message(), Some("jump failed: focus-window failed: session alpha not found. Fix: run 'tuios list-sessions'."));
+    }
+
+    fn loaded() -> App {
+        let mut a = App::new(Vec::new(), false, Some("alpha".into()));
+        a.set_agents(parse(FIXTURE).unwrap(), 118);
+        a
+    }
+
+    fn flashing_titles(a: &mut App) -> Vec<String> {
+        let l = a.layout(118);
+        a.flashing(&l).into_iter().map(|i| l.nodes[i].title.clone()).collect()
+    }
+
+    #[test]
+    fn the_first_list_flashes_nothing() {
+        let mut a = loaded();
+        assert!(flashing_titles(&mut a).is_empty());
+    }
+
+    #[test]
+    fn a_state_change_flashes_that_card_only() {
+        let mut a = loaded();
+        let mut rows = parse(FIXTURE).unwrap();
+        rows.iter_mut().find(|x| x.name == "Docs sweep").unwrap().state = State::Working;
+        a.set_agents(rows, 118);
+        assert_eq!(flashing_titles(&mut a), vec!["Docs sweep"]);
+    }
+
+    #[test]
+    fn a_new_agent_flashes() {
+        let mut a = loaded();
+        let mut rows = parse(FIXTURE).unwrap();
+        let mut fresh = rows[1].clone();
+        fresh.key = Key { session: "alpha".into(), window: "ffffffff-0000-4000-8000-000000000001".into() };
+        fresh.name = "Just arrived".into();
+        fresh.subagents.clear();
+        rows.push(fresh);
+        a.set_agents(rows, 118);
+        assert_eq!(flashing_titles(&mut a), vec!["Just arrived"]);
+    }
+
+    #[test]
+    fn a_subagent_starting_flashes_its_node_and_a_refresh_with_no_change_flashes_nothing() {
+        let mut a = loaded();
+        a.set_agents(parse(FIXTURE).unwrap(), 118);
+        assert!(flashing_titles(&mut a).is_empty());
+        let mut rows = parse(FIXTURE).unwrap();
+        let agent = rows.iter_mut().find(|x| x.name == "Spare").unwrap();
+        agent.subagents.push(crate::agents::model::Subagent { id: "new1".into(), kind: "Explore".into(), description: "d".into(), running: true });
+        a.set_agents(rows, 118);
+        let t = flashing_titles(&mut a);
+        assert!(t.contains(&"Explore".to_string()) && t.contains(&"Spare".to_string()), "{t:?}");
+    }
+
+    #[test]
+    fn a_new_agent_goes_after_the_cards_already_on_screen() {
+        let mut a = loaded();
+        let before = a.layout(118);
+        let mut rows = parse(FIXTURE).unwrap();
+        let mut fresh = rows.iter().find(|x| x.name == "Spare").unwrap().clone();
+        // A window id that sorts before every other: under slice 1's order it would take the first slot.
+        fresh.key = Key { session: "zeta".into(), window: "00000000-0000-0000-0000-000000000000".into() };
+        fresh.name = "Newcomer".into();
+        rows.push(fresh);
+        a.set_agents(rows, 118);
+        let after = a.layout(118);
+        let spare_before = before.nodes.iter().find(|n| n.title == "Spare").unwrap().rect;
+        let spare_after = after.nodes.iter().find(|n| n.title == "Spare").unwrap().rect;
+        let new = after.nodes.iter().find(|n| n.title == "Newcomer").unwrap().rect;
+        assert_eq!((spare_before.x, spare_before.y), (spare_after.x, spare_after.y), "Spare moved");
+        assert!(new.x > spare_after.x || new.y > spare_after.y, "newcomer should come after Spare");
+    }
+
+    #[test]
+    fn a_session_first_seen_later_is_placed_after_the_earlier_ones() {
+        let mut a = App::new(Vec::new(), false, None);
+        let rows = parse(FIXTURE).unwrap();
+        let (first, later): (Vec<_>, Vec<_>) = rows.into_iter().partition(|x| x.key.session != "alpha");
+        a.set_agents(first, 118);
+        a.set_agents([later, parse(FIXTURE).unwrap().into_iter().filter(|x| x.key.session != "alpha").collect()].concat(), 118);
+        let l = a.layout(118);
+        let y = |s: &str| l.sessions.iter().find(|b| b.name == s).unwrap().rect;
+        // alpha was seen last, so its box comes after beta in reading order even though "alpha" sorts first.
+        let (al, be) = (y("alpha"), y("beta"));
+        assert!((al.y, al.x) > (be.y, be.x), "alpha {al:?} should follow beta {be:?}");
+    }
+
+    #[test]
+    fn the_link_starts_live_and_a_message_changes_it() {
+        let mut a = loaded();
+        assert_eq!(a.link, Link::Live);
+        a.link = Link::Reconnecting;
+        assert_eq!(a.link, Link::Reconnecting);
     }
 
     #[test]

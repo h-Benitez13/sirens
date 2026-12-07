@@ -5,6 +5,7 @@
 
 use super::layout::{session_title, Kind, Layout, Node, Rect as LRect};
 use super::model::State;
+use super::stream::Link;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -18,6 +19,7 @@ const DONE: Color = Color::Rgb(158, 206, 106);
 const NEEDS: Color = Color::Rgb(247, 118, 142);
 const HI: Color = Color::Rgb(169, 177, 214);
 const SEL_BG: Color = Color::Rgb(41, 46, 66);
+const FLASH: Color = Color::Rgb(187, 154, 247);
 
 pub fn state_color(s: &State) -> Color {
     match s {
@@ -67,7 +69,17 @@ pub struct View<'a> {
     pub sel: Option<usize>,
     /// The detail panel's two lines for the selected node.
     pub detail: Option<(String, String)>,
+    /// Indexes into `Layout::nodes` of cards that changed a moment ago.
+    pub flash: &'a [usize],
+    pub link: Link,
     pub hint: &'a str,
+}
+
+impl<'a> View<'a> {
+    /// A still frame: nothing selected, nothing flashing, a saved snapshot.
+    pub fn plain(hint: &'a str) -> View<'a> {
+        View { scroll: 0, sel: None, detail: None, flash: &[], link: Link::Static, hint }
+    }
 }
 
 /// Where the jump button sits on screen (column, row, width) for a given screen size.
@@ -91,10 +103,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, l: &Layout, view: &View) {
     }
     c.edges(l, view.sel);
     for (i, n) in l.nodes.iter().enumerate() {
-        c.node(n, view.sel == Some(i));
+        c.node(n, view.sel == Some(i), view.flash.contains(&i));
     }
 
-    top_bar(c.buf, area, l);
+    top_bar(c.buf, area, l, view.link);
     detail(c.buf, area, l, view);
     let bar = Rect { y: area.y + area.height - 1, height: 1, ..area };
     put_str(c.buf, bar, 1, 0, &clip(view.hint, area.width as usize - 2), DIM, false);
@@ -116,11 +128,19 @@ fn detail(buf: &mut Buffer, area: Rect, l: &Layout, view: &View) {
     put_str(buf, row(2), 3, 0, &clip(info, area.width as usize - 4), DIM, false);
 }
 
-fn top_bar(buf: &mut Buffer, area: Rect, l: &Layout) {
+fn top_bar(buf: &mut Buffer, area: Rect, l: &Layout, link: Link) {
     let s = summary(l);
     let bar = Rect { height: 1, ..area };
-    let left = format!("snapshot · {} agents · {} sessions · ", s.agents, s.sessions);
-    put_str(buf, bar, 1, 0, &left, DIM, false);
+    let (label, color) = match link {
+        Link::Static => ("snapshot", DIM),
+        Link::Live => ("● live", DONE),
+        Link::Reconnecting => ("○ reconnecting", NEEDS),
+    };
+    put_str(buf, bar, 1, 0, label, color, false);
+    let left = format!(" · {} agents · {} sessions · ", s.agents, s.sessions);
+    let label_w = label.chars().count() as u16;
+    put_str(buf, bar, 1 + label_w, 0, &left, DIM, false);
+    let left = format!("{label}{left}");
     let n = format!("▲ {} need{} you", s.needs, if s.needs == 1 { "s" } else { "" });
     put_str(buf, bar, 1 + left.chars().count() as u16, 0, &n, if s.needs > 0 { NEEDS } else { DIM }, s.needs > 0);
     let title = "agent map";
@@ -223,12 +243,14 @@ impl Canvas<'_> {
         }
     }
 
-    fn node(&mut self, n: &Node, selected: bool) {
+    fn node(&mut self, n: &Node, selected: bool, flashing: bool) {
         let r = n.rect;
         let color = state_color(&n.state);
         let bg = selected.then_some(SEL_BG);
         let border = if selected {
             TEXT
+        } else if flashing {
+            FLASH
         } else if n.state == State::NeedsInput {
             color
         } else {
@@ -249,7 +271,7 @@ impl Canvas<'_> {
         self.frame(r, edges, border, bg);
         let title = format!(" {} {} ", glyph(&n.state), clip(&n.title, r.w as usize - 6));
         for (i, ch) in title.chars().enumerate() {
-            self.put_on(r.x + 1 + i as u16, r.y, ch, TEXT, selected, bg);
+            self.put_on(r.x + 1 + i as u16, r.y, ch, if flashing && !selected { FLASH } else { TEXT }, selected || flashing, bg);
         }
         self.put_on(r.x + 2, r.y, glyph(&n.state), color, false, bg);
         for (i, line) in n.lines.iter().enumerate() {
@@ -363,7 +385,7 @@ mod tests {
         let area = Rect::new(0, 0, cols, l.height + CHROME);
         let mut buf = Buffer::empty(area);
         let detail = sel.map(|_| ("● picked".to_string(), "info line".to_string()));
-        draw(&mut buf, area, &l, &View { scroll: 0, sel, detail, hint: "q quit" });
+        draw(&mut buf, area, &l, &View { scroll: 0, sel, detail, flash: &[], link: Link::Static, hint: "q quit" });
         to_text(&buf)
     }
 
@@ -399,7 +421,7 @@ mod tests {
         let area = Rect::new(0, 0, 118, l.height + CHROME);
         let mut buf = Buffer::empty(area);
         let detail = Some(("a\nb".to_string(), "c\td".to_string()));
-        draw(&mut buf, area, &l, &View { scroll: 0, sel: Some(0), detail, hint: "x\ny" });
+        draw(&mut buf, area, &l, &View { scroll: 0, sel: Some(0), detail, flash: &[0], link: Link::Live, hint: "x\ny" });
         assert!(to_text(&buf).contains("two lines"));
     }
 
