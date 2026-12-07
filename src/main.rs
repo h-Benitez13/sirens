@@ -1,4 +1,6 @@
+mod agents;
 mod canvas;
+mod term;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -259,6 +261,21 @@ enum Command {
         /// Path of the drawing file
         path: PathBuf,
     },
+    /// Open the tuios agent map (read-only)
+    Agents {
+        /// Read the agent list from a `list-agents --json` file instead of asking tuios
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Print one plain-text frame and exit
+        #[arg(long)]
+        once: bool,
+        /// Show where each click lands in the hint bar
+        #[arg(long)]
+        debug_clicks: bool,
+        /// Width in columns for `--once`
+        #[arg(long, default_value_t = 118)]
+        width: u16,
+    },
     /// Run as an MCP server (not in this slice)
     Mcp,
     /// Register sirens with agent configs (not in this slice)
@@ -338,6 +355,18 @@ fn run(cli: Cli) -> Result<i32> {
                     line,
                 },
             )?;
+            Ok(0)
+        }
+        Command::Agents { file, once, debug_clicks, width } => {
+            let source = match file {
+                Some(path) => agents::Source::File(path),
+                None => agents::Source::Tuios,
+            };
+            if once {
+                agents::once(&source, width)?;
+            } else {
+                agents::live(&source, debug_clicks)?;
+            }
             Ok(0)
         }
         Command::Render { path } => {

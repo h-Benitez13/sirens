@@ -1,0 +1,237 @@
+{
+ "agents": [
+  {
+   "session": "alpha",
+   "window_id": "00000000-0000-4000-8000-000000000001",
+   "name": "Orchestrator",
+   "state": "working",
+   "parent": null,
+   "subagent_list": []
+  },
+  {
+   "session": "alpha",
+   "window_id": "00000000-0000-4000-8000-000000000002",
+   "name": "Login redirect fix",
+   "state": "working",
+   "parent": {
+    "session": "alpha",
+    "window": "00000000-0000-4000-8000-000000000001",
+    "agent_session_id": "sess-1",
+    "harness": "claude-code"
+   },
+   "subagent_list": []
+  },
+  {
+   "session": "alpha",
+   "window_id": "00000000-0000-4000-8000-000000000003",
+   "name": "Billing page tests",
+   "state": "idle",
+   "parent": {
+    "session": "alpha",
+    "window": "00000000-0000-4000-8000-000000000001",
+    "agent_session_id": "sess-1",
+    "harness": "claude-code"
+   },
+   "subagent_list": []
+  },
+  {
+   "session": "alpha",
+   "window_id": "00000000-0000-4000-8000-000000000004",
+   "name": "Schema migration",
+   "state": "done",
+   "parent": {
+    "session": "alpha",
+    "window": "00000000-0000-4000-8000-000000000001",
+    "agent_session_id": "sess-1",
+    "harness": "claude-code"
+   },
+   "subagent_list": []
+  },
+  {
+   "session": "alpha",
+   "window_id": "00000000-0000-4000-8000-000000000005",
+   "name": "Docs sweep",
+   "state": "idle",
+   "parent": {
+    "session": "alpha",
+    "window": "00000000-0000-4000-8000-000000000001",
+    "agent_session_id": "sess-1",
+    "harness": "claude-code"
+   },
+   "subagent_list": []
+  },
+  {
+   "session": "alpha",
+   "window_id": "00000000-0000-4000-8000-000000000006",
+   "name": "Lint cleanup",
+   "state": "needs_input",
+   "parent": {
+    "session": "alpha",
+    "window": "00000000-0000-4000-8000-000000000001",
+    "agent_session_id": "sess-1",
+    "harness": "claude-code"
+   },
+   "subagent_list": []
+  },
+  {
+   "session": "alpha",
+   "window_id": "00000000-0000-4000-8000-000000000007",
+   "name": "Flaky spec hunt",
+   "state": "idle",
+   "parent": {
+    "session": "alpha",
+    "window": "00000000-0000-4000-8000-000000000001",
+    "agent_session_id": "sess-1",
+    "harness": "claude-code"
+   },
+   "subagent_list": []
+  },
+  {
+   "session": "alpha",
+   "window_id": "00000000-0000-4000-8000-000000000008",
+   "name": "API client types",
+   "state": "done",
+   "parent": {
+    "session": "alpha",
+    "window": "00000000-0000-4000-8000-000000000001",
+    "agent_session_id": "sess-1",
+    "harness": "claude-code"
+   },
+   "subagent_list": []
+  },
+  {
+   "session": "alpha",
+   "window_id": "00000000-0000-4000-8000-000000000009",
+   "name": "Release notes",
+   "state": "working",
+   "parent": {
+    "session": "alpha",
+    "window": "00000000-0000-4000-8000-000000000001",
+    "agent_session_id": "sess-1",
+    "harness": "claude-code"
+   },
+   "subagent_list": []
+  },
+  {
+   "session": "alpha",
+   "window_id": "00000000-0000-4000-8000-000000000010",
+   "name": "Migration review",
+   "state": "idle",
+   "parent": {
+    "session": "alpha",
+    "window": "00000000-0000-4000-8000-000000000004",
+    "agent_session_id": "sess-4",
+    "harness": "claude-code"
+   },
+   "subagent_list": []
+  },
+  {
+   "session": "alpha",
+   "window_id": "00000000-0000-4000-8000-000000000011",
+   "name": "Scratch analysis",
+   "state": "idle",
+   "parent": null,
+   "subagent_list": [
+    {
+     "id": "sub1",
+     "type": "general-purpose",
+     "description": "Read the logs",
+     "state": "running"
+    },
+    {
+     "id": "sub2",
+     "type": "Explore",
+     "description": "Find usages",
+     "state": "done"
+    }
+   ]
+  },
+  {
+   "session": "beta",
+   "window_id": "00000000-0000-4000-8000-000000000012",
+   "name": "Beta lead",
+   "state": "idle",
+   "parent": null,
+   "subagent_list": []
+  },
+  {
+   "session": "beta",
+   "window_id": "00000000-0000-4000-8000-000000000013",
+   "name": "Carryover from alpha",
+   "state": "idle",
+   "parent": {
+    "session": "alpha",
+    "window": "00000000-0000-4000-8000-000000000001",
+    "agent_session_id": "sess-1",
+    "harness": "claude-code"
+   },
+   "subagent_list": []
+  },
+  {
+   "session": "gamma",
+   "window_id": "00000000-0000-4000-8000-000000000014",
+   "name": "Research",
+   "state": "working",
+   "parent": null,
+   "subagent_list": [
+    {
+     "id": "sub3",
+     "type": "general-purpose",
+     "description": "Source A",
+     "state": "running"
+    },
+    {
+     "id": "sub4",
+     "type": "general-purpose",
+     "description": "Source B",
+     "state": "running"
+    },
+    {
+     "id": "sub5",
+     "type": "Explore",
+     "description": "x",
+     "state": "done"
+    },
+    {
+     "id": "sub6",
+     "type": "Explore",
+     "description": "y",
+     "state": "done"
+    },
+    {
+     "id": "sub7",
+     "type": "Explore",
+     "description": "z",
+     "state": "failed"
+    }
+   ]
+  },
+  {
+   "session": "delta",
+   "window_id": "00000000-0000-4000-8000-000000000015",
+   "name": "Needs a decision",
+   "state": "needs_input",
+   "parent": null,
+   "subagent_list": []
+  },
+  {
+   "session": "epsilon",
+   "window_id": "00000000-0000-4000-8000-000000000016",
+   "name": "Notes",
+   "state": "done",
+   "parent": null,
+   "subagent_list": []
+  },
+  {
+   "session": "zeta",
+   "window_id": "00000000-0000-4000-8000-000000000017",
+   "name": "Spare",
+   "state": "idle",
+   "parent": null,
+   "subagent_list": []
+  }
+ ],
+ "all_sessions": true,
+ "success": true,
+ "total": 17
+}
