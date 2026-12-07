@@ -87,7 +87,15 @@ sirens agents
 
 A read-only map of every agent pane across your [tuios](https://github.com/Gaurav-Gosain/tuios) sessions: one node per agent, grouped by session, with spawn edges and running subagents under their parent. It updates itself: it listens to tuios's event stream (`tuios subscribe`) and re-reads `list-agents` once after each burst of changes, so a new agent, a closed pane, a state change or a subagent shows up with no key press, and cards that are already on screen stay where they are. If the stream drops it reconnects and re-reads. Select a card with arrows, Tab or a click; Enter or a second click jumps to its pane. `r` forces a read, `q` quits. It needs tuios on your PATH.
 
-`sirens agents --file list.json` reads a saved `list-agents` JSON file instead. `sirens agents --once` prints one text frame and exits, with `--width N` to pick the width.
+### Messages between agents
+
+When one agent writes to another (`send-agent-message`, `ask-agent`), the map draws a heavy line from sender to recipient with an arrow at the recipient. It fades over 30 s and is gone at 60 s. A dashed line means tuios could not prove who sent it (the sender is only a claim). A child whose parent is in another session gets a light spawn line from the parent. The lines are routed around the cards, so they never cross one. `i` hides or shows the message lines; selecting a card keeps its lines bright and dims the others.
+
+Under the map a feed lists the last seven interactions, newest first: how long ago, sender, recipient, `msg` or `ask`, `proven` or `claimed`, and whether the line is still on the map. Mail to the person reads `→ you` and has no line; a pane that has closed reads `(gone)`. Click a row to select its sender. `f` hides the feed, and it hides itself on a terminal under 36 rows.
+
+What it reads: `tuios read-agent-messages --json` on one session's mail ring after that session sees news (an `agent-message` event, or an `agent-state` change, since an ask makes no event of its own). It keeps who, to whom, when and whether the sender is proven. **Message text and subjects are never read: the parser has no field for them.** It never passes `-w`, so nothing is marked read. What it cannot see: `delegate`, `fan`, `send-keys` and queued prompts leave no trace in the ring. The ring lives in tuios's memory, so history starts at whatever it holds when you open the map.
+
+`sirens agents --file list.json` reads a saved `list-agents` JSON file instead. With `--once --mail-file ring.json` the text frame includes the feed and the lines. `sirens agents --once` prints one text frame and exits, with `--width N` to pick the width.
 
 A repo is not required. A JSON file is the whole drawing. `--file` and `--line` are how a node points at code. Missing anchors do not block the canvas. They mean the drawing is not tied to a checkout yet.
 

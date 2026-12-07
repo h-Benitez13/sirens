@@ -7,6 +7,7 @@ pub mod interactions;
 pub mod layout;
 pub mod model;
 pub mod render;
+pub mod route;
 pub mod stream;
 pub mod tuios;
 
@@ -70,9 +71,10 @@ pub fn once(source: &Source, width: u16, mail: Option<&std::path::Path>) -> Resu
         app.now_ns = app.interactions().last().map_or(0, |i| i.sent_at) + 1_000_000_000;
     }
     let feed = mail.map(|_| app.feed());
+    let (wires, cross) = app.wires(&l);
     let area = Rect::new(0, 0, width, l.height + render::chrome(feed.is_some()));
     let mut buf = Buffer::empty(area);
-    let view = render::View { feed: feed.as_deref(), ..render::View::plain("") };
+    let view = render::View { feed: feed.as_deref(), wires: &wires, cross: &cross, ..render::View::plain("") };
     render::draw(&mut buf, area, &l, &view);
     print!("{}", render::to_text(&buf));
     Ok(())
@@ -139,6 +141,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
             let (scroll, link) = (app.scroll, app.link);
             let hint = app.message().unwrap_or(HINT).to_string();
             let feed = app.feed_visible(size.height).then(|| app.feed());
+            let (wires, cross) = app.wires(&l);
             terminal.draw(|f| {
                 let area = f.area();
                 let view = render::View {
@@ -149,6 +152,8 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
                     link,
                     hint: &hint,
                     feed: feed.as_deref(),
+                    wires: &wires,
+                    cross: &cross,
                 };
                 render::draw(f.buffer_mut(), area, &l, &view);
             })?;
