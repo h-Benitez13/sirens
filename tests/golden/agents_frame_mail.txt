@@ -1,5 +1,5 @@
- snapshot · 17 agents · 6 sessions · ▲ 2 need you                                                           agent map
-╭─ session · alpha ────────────────────────────────────────────────────────────────╮
+ ◆ sirens  snapshot    ▲ 2 need you    ● 4 working   ○ 8 idle   ✓ 3 done                       17 agents · 6 sessions
+╭─ alpha · 11 agents  ▲1 ──────────────────────────────────────────────────────────╮
 │                                                                                  │
 │ ┌ ● Orchestrator ──────┐                                                         │
 │ │ working              │┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                         │
@@ -25,9 +25,9 @@
 │╏  │     └──────────────────────┘                      ┃┃                         │
 │╏  ├─────────────┬─────────────────────────┬───────────┃┃────────────┐            │
 │╏  │             ▾                         ▾           ┃┃            ▾            │
-│╏  │ ┌ ○ Docs sweep ────────┐  ┌ ▲ Lint cleanup ──────┐┃┃┌ ○ Flaky spec hunt ───┐ │
-│╏  │ │ idle                 │  │ needs input          │┃┃│ idle                 │ │
-│╏  │ └──────────────────────┘  └──────────────────────┘┃┃└──────────────────────┘ │
+│╏  │ ┌ ○ Docs sweep ────────┐  ┏ ▲ Lint cleanup ━━━━━━┓┃┃┌ ○ Flaky spec hunt ───┐ │
+│╏  │ │ idle                 │  ┃ needs input          ┃┃┃│ idle                 │ │
+│╏  │ └──────────────────────┘  ┗━━━━━━━━━━━━━━━━━━━━━━┛┃┃└──────────────────────┘ │
 │╏  └─────────────┬─────────────────────────┐           ┃┃                         │
 │╏                ▾                         ▾           ┃┃                         │
 │╏    ┌ ✓ API client types ──┐  ┌ ● Release notes ─────┐┃┃                         │
@@ -48,15 +48,15 @@
 │                                                     ┃ │┃                         │
 ╰─────────────────────────────────────────────────────┃─│┃─────────────────────────╯
                                                       ┣━━┛
-╭─ session · beta ───────────────────────────────────╮┃╭─ session · delta ────────╮ ╭─ session · epsilon ──────╮
+╭─ beta · 2 agents ──────────────────────────────────╮┃╭─ delta · 1 agent  ▲1 ────╮ ╭─ epsilon · 1 agent ──────╮
 │                         ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━┫│                          │ │                          │
-│ ┌ ○ Beta lead ─────────┐┃ ┌ ○ Carryover from al… ┐ │┃│ ┌ ▲ Needs a decision ──┐ │ │ ┌ ✓ Notes ─────────────┐ │
-│ │ idle                 │◀ │ ◂ Orchestrator (alp… │╺━┛│ │ needs input          │ │ │ │ done                 │ │
-│ └──────────────────────┘  └──────────────────────┘ │ │ └──────────────────────┘ │ │ └──────────────────────┘ │
+│ ┌ ○ Beta lead ─────────┐┃ ┌ ○ Carryover from al… ┐ │┃│ ┏ ▲ Needs a decision ━━┓ │ │ ┌ ✓ Notes ─────────────┐ │
+│ │ idle                 │◀ │ ◂ Orchestrator (alp… │╺━┛│ ┃ needs input          ┃ │ │ │ done                 │ │
+│ └──────────────────────┘  └──────────────────────┘ │ │ ┗━━━━━━━━━━━━━━━━━━━━━━┛ │ │ └──────────────────────┘ │
 │                                                    │ │                          │ │                          │
 ╰────────────────────────────────────────────────────╯ ╰──────────────────────────╯ ╰──────────────────────────╯
 
-╭─ session · gamma ──────────────────────────────────────╮ ╭─ session · zeta ─────────╮
+╭─ gamma · 1 agent ──────────────────────────────────────╮ ╭─ zeta · 1 agent ─────────╮
 │                                                        │ │                          │
 │ ┌ ● Research ──────────┐                               │ │ ┌ ○ Spare ─────────────┐ │
 │ │ working              │                               │ │ │ idle                 │ │
@@ -70,15 +70,15 @@
 │     ╰──────────────────────╯  ╰──────────────────────╯ │
 │                                                        │
 ╰────────────────────────────────────────────────────────╯
-──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  nothing selected
+ SELECTED
+   nothing selected  ·  arrows or click to pick a card
 
- RECENT INTERACTION metadata only, message bodies are never read · delegate, fan and send-keys leave no trace
-   4s ago  msg Closed pane (gone) → Orchestrator                                                     claimed ○ faded
-   5s ago  msg Research → you                                                                        proven  ○ faded
-   6s ago  ask Orchestrator → Beta lead                                                              proven  ● on map
-   7s ago  msg Carryover from alpha → Orchestrator                                                   proven  ● on map
-   8s ago  msg Scratch analysis → Orchestrator                                                       claimed ● on map
-   9s ago  msg Login redirect fix → Orchestrator                                                     proven  ● on map
-  10s ago  msg Orchestrator → Login redirect fix                                                     proven  ● on map
- q quit
+ RECENT INTERACTION  metadata only · message bodies are never read · delegate, fan and send-keys leave no trace  ────
+   4s ago   msg   Closed pane (gone) → Orchestrator                                               ? claimed  ○ faded
+   5s ago   msg   Research → you                                                                  ✓ proven   ○ faded
+   6s ago   ask   Orchestrator → Beta lead                                                        ✓ proven   ● on map
+   7s ago   msg   Carryover from alpha → Orchestrator                                             ✓ proven   ● on map
+   8s ago   msg   Scratch analysis → Orchestrator                                                 ? claimed  ● on map
+   9s ago   msg   Login redirect fix → Orchestrator                                               ✓ proven   ● on map
+  10s ago   msg   Orchestrator → Login redirect fix                                               ✓ proven   ● on map
+  ↑↓←→  move   Tab  next   n  needs you   ↵  jump   i  lines   f  feed   PgUp PgDn  scroll   r  refresh   q  quit

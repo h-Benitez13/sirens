@@ -4,7 +4,7 @@
 use super::interactions::{Interaction, MailKind};
 use super::layout::{layout_ranked, Kind, Layout, Node, Ranks};
 use super::model::{Agent, Key, State};
-use super::render::{self, button_at, FeedRow, Wire, FEED_ENTRIES, FEED_MIN_HEIGHT, FEED_ROWS};
+use super::render::{self, button_at, Detail, FeedRow, Wire, FEED_ENTRIES, FEED_MIN_HEIGHT, FEED_ROWS};
 use super::route::{route, Grid, Path};
 use super::stream::Link;
 use std::collections::hash_map::DefaultHasher;
@@ -465,22 +465,18 @@ impl App {
         }
     }
 
-    /// The two lines of the detail panel for the selected node.
-    pub fn detail(&self, l: &Layout) -> Option<(String, String)> {
+    /// The detail panel for the selected node: its state, title and labelled fields.
+    pub fn detail(&self, l: &Layout) -> Option<Detail> {
         let n = &l.nodes[self.index(l)?];
         let agent = self.agents.iter().find(|a| a.key == n.key)?;
-        Some(match n.kind {
+        let fields = match n.kind {
             Kind::Subagent => {
                 let sub = agent.subagents.iter().find(|s| Some(&s.id) == n.sub.as_ref());
-                (
-                    format!("{} {}   subagent", super::render::glyph(&n.state), n.title),
-                    format!(
-                        "{} · subagent of {} · {}",
-                        n.key.session,
-                        agent.name,
-                        sub.map_or("", |s| s.description.as_str())
-                    ),
-                )
+                vec![
+                    ("session", n.key.session.clone()),
+                    ("subagent of", agent.name.clone()),
+                    ("task", sub.map_or(String::new(), |s| s.description.clone())),
+                ]
             }
             Kind::Agent => {
                 let parent = agent
@@ -490,20 +486,16 @@ impl App {
                     .unwrap_or_else(|| "none".into());
                 let kids = self.agents.iter().filter(|a| a.parent.as_ref() == Some(&agent.key)).count();
                 let subs = agent.running_subagents().count();
-                (
-                    format!("{} {}   {}", super::render::glyph(&n.state), n.title, n.state.label()),
-                    format!(
-                        "{} · {} · parent {} · {} children · {} sub +{} done",
-                        n.key.session,
-                        n.key.short(),
-                        parent,
-                        kids,
-                        subs,
-                        agent.finished_subagents()
-                    ),
-                )
+                vec![
+                    ("session", n.key.session.clone()),
+                    ("pane", n.key.short().to_string()),
+                    ("parent", parent),
+                    ("children", kids.to_string()),
+                    ("subagents", format!("{subs} running · {} done", agent.finished_subagents())),
+                ]
             }
-        })
+        };
+        Some(Detail { state: n.state.clone(), subagent: n.kind == Kind::Subagent, title: n.title.clone(), fields })
     }
 }
 
@@ -882,9 +874,12 @@ mod tests {
     fn detail_names_the_parent_and_counts() {
         let (mut a, l) = app();
         a.select(&l, at(&l, "Migration review"));
-        let (head, info) = a.detail(&l).unwrap();
-        assert!(head.contains("Migration review") && head.contains("idle"));
-        assert!(info.contains("parent Schema migration") && info.contains("alpha"));
+        let d = a.detail(&l).unwrap();
+        assert!(d.title == "Migration review" && d.state.label() == "idle" && !d.subagent);
+        let field = |k: &str| d.fields.iter().find(|(l, _)| *l == k).map(|(_, v)| v.as_str());
+        assert_eq!(field("parent"), Some("Schema migration"));
+        assert_eq!(field("session"), Some("alpha"));
+        assert_eq!(field("children"), Some("0"));
     }
 
     const RING: &str = include_str!("../../tests/ring_fixture.json");

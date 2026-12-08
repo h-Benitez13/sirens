@@ -80,9 +80,9 @@ pub fn once(source: &Source, width: u16, mail: Option<&std::path::Path>) -> Resu
     Ok(())
 }
 
-const HINT: &str = "↑↓←→ move   Tab next   n needs you   Enter or click selected: jump   i lines   f feed   PgUp PgDn scroll   r refresh   q quit";
 const WHEEL: u16 = 3;
-/// Wake up this often with nothing to do, only so a message or a flash can expire on screen.
+/// Wake up this often with nothing to do, so a message or a flash can expire on screen and the
+/// working spinner turns.
 const IDLE_REDRAW: Duration = Duration::from_millis(250);
 
 /// Open the live map in this terminal.
@@ -139,7 +139,10 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
         if redraw {
             let (sel, detail, flash) = (app.index(&l), app.detail(&l), app.flashing(&l));
             let (scroll, link) = (app.scroll, app.link);
-            let hint = app.message().unwrap_or(HINT).to_string();
+            // Empty shows the keys.
+            let hint = app.message().unwrap_or("").to_string();
+            // Wall-clock based, so it turns at the same pace however often events redraw.
+            let spin = (app.now_ns / IDLE_REDRAW.as_nanos() as u64) as usize;
             let feed = app.feed_visible(size.height).then(|| app.feed());
             let (wires, cross) = app.wires(&l);
             terminal.draw(|f| {
@@ -154,6 +157,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
                     feed: feed.as_deref(),
                     wires: &wires,
                     cross: &cross,
+                    spin: Some(spin),
                 };
                 render::draw(f.buffer_mut(), area, &l, &view);
             })?;

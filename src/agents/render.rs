@@ -2,9 +2,12 @@
 //!
 //! Lines are drawn from a direction mask per cell (N=1, E=2, S=4, W=8), so two edges that
 //! meet or cross merge into the right box-drawing glyph instead of overdrawing each other.
+//!
+//! Fills (card tints, the filled chrome rows) are mixed toward `BG`, the palette's own
+//! background. On a terminal with another dark background they still read as faint tints.
 
 use super::interactions::MailKind;
-use super::layout::{session_title, Kind, Layout, Node, Rect as LRect};
+use super::layout::{Kind, Layout, Node, Rect as LRect, SessionBox};
 use super::model::State;
 use super::route::Path;
 use super::stream::Link;
@@ -21,9 +24,17 @@ const IDLE: Color = Color::Rgb(122, 162, 247);
 const DONE: Color = Color::Rgb(158, 206, 106);
 const NEEDS: Color = Color::Rgb(247, 118, 142);
 const HI: Color = Color::Rgb(169, 177, 214);
-const SEL_BG: Color = Color::Rgb(41, 46, 66);
 const FLASH: Color = Color::Rgb(187, 154, 247);
 const MSG: Color = Color::Rgb(125, 207, 255);
+/// The background fills are mixed toward, and the text colour on a solid pill.
+const BG: Color = Color::Rgb(26, 27, 38);
+/// The filled chrome rows: top bar, detail panel, hint bar.
+const PANEL: Color = Color::Rgb(22, 22, 30);
+/// A key-cap in the hint bar.
+const CAP: Color = Color::Rgb(41, 46, 66);
+
+/// Frames of the working spinner. The live loop advances one per idle redraw.
+pub const SPIN: [char; 4] = ['◐', '◓', '◑', '◒'];
 
 pub fn state_color(s: &State) -> Color {
     match s {
@@ -50,14 +61,21 @@ pub struct Summary {
     pub agents: usize,
     pub sessions: usize,
     pub needs: usize,
+    pub working: usize,
+    pub idle: usize,
+    pub done: usize,
 }
 
 pub fn summary(l: &Layout) -> Summary {
-    let agents = l.nodes.iter().filter(|n| n.kind == Kind::Agent);
+    let agents: Vec<&Node> = l.nodes.iter().filter(|n| n.kind == Kind::Agent).collect();
+    let count = |s: State| agents.iter().filter(|n| n.state == s).count();
     Summary {
-        agents: agents.clone().count(),
+        agents: agents.len(),
         sessions: l.sessions.len(),
-        needs: agents.filter(|n| n.state == State::NeedsInput).count(),
+        needs: count(State::NeedsInput),
+        working: count(State::Working),
+        idle: count(State::Idle),
+        done: count(State::Done),
     }
 }
 
@@ -91,7 +109,30 @@ pub struct FeedRow {
     pub hot: bool,
 }
 
-pub const BUTTON: &str = "[ ↵ jump to pane ]";
+pub const BUTTON: &str = "  ↵  jump to pane  ";
+
+/// The hint bar's keys, drawn as key-caps when no message is showing.
+pub const KEYS: &[(&str, &str)] = &[
+    ("↑↓←→", "move"),
+    ("Tab", "next"),
+    ("n", "needs you"),
+    ("↵", "jump"),
+    ("i", "lines"),
+    ("f", "feed"),
+    ("PgUp PgDn", "scroll"),
+    ("r", "refresh"),
+    ("q", "quit"),
+];
+
+/// What the detail panel shows for the selected node.
+#[derive(Debug, Clone)]
+pub struct Detail {
+    pub state: State,
+    pub subagent: bool,
+    pub title: String,
+    /// Label and value pairs, drawn in order on the panel's second line.
+    pub fields: Vec<(&'static str, String)>,
+}
 
 /// One message line to draw: a routed path, how bright it is now, and how it is drawn.
 pub struct Wire {
@@ -108,11 +149,12 @@ pub struct View<'a> {
     pub scroll: u16,
     /// Index into `Layout::nodes`.
     pub sel: Option<usize>,
-    /// The detail panel's two lines for the selected node.
-    pub detail: Option<(String, String)>,
+    /// The detail panel for the selected node.
+    pub detail: Option<Detail>,
     /// Indexes into `Layout::nodes` of cards that changed a moment ago.
     pub flash: &'a [usize],
     pub link: Link,
+    /// A message for the hint bar. Empty shows the keys.
     pub hint: &'a str,
     /// The feed, newest first. `None` hides the panel (and its rows go back to the map).
     pub feed: Option<&'a [FeedRow]>,
@@ -120,12 +162,14 @@ pub struct View<'a> {
     pub wires: &'a [Wire],
     /// Spawn lines between sessions, which `Layout::edges` cannot hold.
     pub cross: &'a [Rc<Path>],
+    /// The spinner's frame. `None` draws working agents with a still `●`.
+    pub spin: Option<usize>,
 }
 
 impl<'a> View<'a> {
     /// A still frame: nothing selected, nothing flashing, a saved snapshot.
     pub fn plain(hint: &'a str) -> View<'a> {
-        View { scroll: 0, sel: None, detail: None, flash: &[], link: Link::Static, hint, feed: None, wires: &[], cross: &[] }
+        View { scroll: 0, sel: None, detail: None, flash: &[], link: Link::Static, hint, feed: None, wires: &[], cross: &[], spin: None }
     }
 }
 
@@ -152,91 +196,137 @@ pub fn draw(buf: &mut Buffer, area: Rect, l: &Layout, view: &View) {
 
     for s in &l.sessions {
         c.frame(s.rect, Edges::Round, FAINT, None);
-        c.text(s.rect.x + 2, s.rect.y, &session_title(&s.name), DIM, false);
+        c.session_title(l, s);
     }
     c.edges(l, view.sel);
     c.wires(l, view.cross, view.wires);
     for (i, n) in l.nodes.iter().enumerate() {
-        c.node(n, view.sel == Some(i), view.flash.contains(&i));
+        let spin = view.spin.map(|t| SPIN[(t + i) % SPIN.len()]);
+        c.node(n, view.sel == Some(i), view.flash.contains(&i), spin);
     }
 
     top_bar(c.buf, area, l, view.link);
-    detail(c.buf, area, l, view, chrome);
+    detail(c.buf, area, view, chrome);
     if let Some(rows) = view.feed {
         feed(c.buf, area, rows);
     }
-    let bar = Rect { y: area.y + area.height - 1, height: 1, ..area };
-    put_str(c.buf, bar, 1, 0, &clip(view.hint, area.width as usize - 2), DIM, false);
+    hint_bar(c.buf, area, view.hint);
 }
 
-fn detail(buf: &mut Buffer, area: Rect, l: &Layout, view: &View, chrome: u16) {
+fn detail(buf: &mut Buffer, area: Rect, view: &View, chrome: u16) {
     let top = area.y + area.height - chrome + 1;
     let row = |y| Rect { y: top + y, height: 1, ..area };
-    put_str(buf, row(0), 0, 0, &"─".repeat(area.width as usize), FAINT, false);
-    let (Some(i), Some((head, info))) = (view.sel, view.detail.as_ref()) else {
-        put_str(buf, row(1), 2, 0, "nothing selected", FAINT, false);
+    for y in 0..3 {
+        fill_row(buf, row(y), PANEL);
+    }
+    put(buf, row(0), 1, "SELECTED", FAINT, true, None);
+    let (Some(_), Some(d)) = (view.sel, view.detail.as_ref()) else {
+        put(buf, row(1), 3, "nothing selected  ·  arrows or click to pick a card", FAINT, false, None);
         return;
     };
-    let color = state_color(&l.nodes[i].state);
-    put_str(buf, row(1), 1, 0, "▌", color, false);
-    put_str(buf, row(1), 3, 0, &clip(head, area.width as usize - BUTTON.chars().count() - 8), TEXT, false);
+    let color = state_color(&d.state);
+    let label = if d.subagent { "SUBAGENT".to_string() } else { d.state.label().to_uppercase() };
+    let x = put(buf, row(1), 2, &format!(" {} {} ", glyph(&d.state), label), BG, true, Some(color));
     let (bx, _, _) = button_at(area.width, area.height, chrome);
-    put_str(buf, row(1), bx, 0, BUTTON, WORKING, false);
-    put_str(buf, row(2), 3, 0, &clip(info, area.width as usize - 4), DIM, false);
+    let room = bx.saturating_sub(x + 4) as usize;
+    put(buf, row(1), x + 2, &clip(&d.title, room), TEXT, true, None);
+    put(buf, row(1), bx, BUTTON, BG, true, Some(WORKING));
+    let mut fx = 3;
+    for (k, v) in &d.fields {
+        fx = put(buf, row(2), fx, k, FAINT, false, None) + 1;
+        fx = put(buf, row(2), fx, v, TEXT, false, None) + 3;
+    }
 }
 
 /// The interaction feed: a header, then up to seven entries, newest first.
 fn feed(buf: &mut Buffer, area: Rect, rows: &[FeedRow]) {
     let top = area.y + feed_top(area.height);
     let row = |y| Rect { y: top + y, height: 1, ..area };
-    let w = area.width as usize;
+    let w = area.width;
     let head = "RECENT INTERACTION";
-    put_str(buf, row(0), 1, 0, head, HI, true);
-    let note = "metadata only, message bodies are never read · delegate, fan and send-keys leave no trace";
-    put_str(buf, row(0), 2 + head.len() as u16, 0, &clip(note, w.saturating_sub(head.len() + 4)), FAINT, false);
+    let x = put(buf, row(0), 1, head, HI, true, None) + 2;
+    let note = "metadata only · message bodies are never read · delegate, fan and send-keys leave no trace";
+    let end = put(buf, row(0), x, &clip(note, w.saturating_sub(x + 4) as usize), FAINT, false, None) + 2;
+    if end + 1 < w {
+        put(buf, row(0), end, &"─".repeat((w - 1 - end) as usize), mix(FAINT, BG, 0.5), false, None);
+    }
     if rows.is_empty() {
-        put_str(buf, row(1), 2, 0, "no messages yet", FAINT, false);
+        put(buf, row(1), 2, "no messages yet", FAINT, false, None);
     }
     // Fixed columns on the right keep the names the only part that gets clipped.
-    let right = 17usize;
+    let right = 20u16;
     for (i, r) in rows.iter().take(FEED_ENTRIES).enumerate() {
         let y = 1 + i as u16;
-        let base = if r.hot { TEXT } else { DIM };
-        put_str(buf, row(y), 1, 0, &format!("{:>8}", r.age), if r.hot { HI } else { FAINT }, false);
-        let (tag, tag_color) = match r.kind {
-            MailKind::Ask => ("ask", WORKING),
-            MailKind::Message => ("msg", base),
+        put(buf, row(y), 1, &format!("{:>8}", r.age), if r.hot { HI } else { FAINT }, false, None);
+        let kc = match r.kind {
+            MailKind::Ask => WORKING,
+            MailKind::Message => MSG,
         };
-        put_str(buf, row(y), 11, 0, tag, tag_color, r.kind == MailKind::Ask);
+        match r.kind {
+            MailKind::Ask => put(buf, row(y), 11, " ask ", kc, true, Some(mix(kc, BG, 0.18))),
+            MailKind::Message => put(buf, row(y), 11, " msg ", kc, false, Some(mix(kc, BG, 0.12))),
+        };
         let name = |n: &str, gone: bool| if gone { format!("{n} (gone)") } else { n.to_string() };
-        let who = format!("{} → {}", name(&r.from, r.from_gone), name(&r.to, r.to_gone));
-        let room = w.saturating_sub(16 + right);
-        let color = if r.from_gone || r.to_gone { FAINT } else { base };
-        put_str(buf, row(y), 15, 0, &clip(&who, room), color, r.hot);
-        let x = (w.saturating_sub(right)) as u16;
-        put_str(buf, row(y), x, 0, if r.proven { "proven" } else { "claimed" }, if r.proven { DIM } else { WORKING }, false);
+        let color = |gone: bool| if gone { FAINT } else if r.hot { TEXT } else { HI };
+        let limit = w.saturating_sub(right + 1);
+        let mut x = put(buf, row(y), 18, &clip(&name(&r.from, r.from_gone), limit.saturating_sub(18) as usize), color(r.from_gone), r.hot, None);
+        if x + 4 < limit {
+            x = put(buf, row(y), x + 1, "→", kc, true, None);
+            put(buf, row(y), x + 1, &clip(&name(&r.to, r.to_gone), (limit - x - 1) as usize), color(r.to_gone), r.hot, None);
+        }
+        let rx = w.saturating_sub(right);
+        let (proof, pc) = if r.proven { ("✓ proven", DIM) } else { ("? claimed", WORKING) };
+        put(buf, row(y), rx, proof, pc, false, None);
         let (map, mc) = if r.on_map { ("● on map", DONE) } else { ("○ faded", FAINT) };
-        put_str(buf, row(y), x + 8, 0, map, mc, false);
+        put(buf, row(y), rx + 11, map, mc, false, None);
     }
 }
 
 fn top_bar(buf: &mut Buffer, area: Rect, l: &Layout, link: Link) {
     let s = summary(l);
     let bar = Rect { height: 1, ..area };
+    fill_row(buf, bar, PANEL);
+    let mut x = put(buf, bar, 1, "◆ sirens", FLASH, true, None) + 2;
     let (label, color) = match link {
         Link::Static => ("snapshot", DIM),
         Link::Live => ("● live", DONE),
         Link::Reconnecting => ("○ reconnecting", NEEDS),
     };
-    put_str(buf, bar, 1, 0, label, color, false);
-    let left = format!(" · {} agents · {} sessions · ", s.agents, s.sessions);
-    let label_w = label.chars().count() as u16;
-    put_str(buf, bar, 1 + label_w, 0, &left, DIM, false);
-    let left = format!("{label}{left}");
-    let n = format!("▲ {} need{} you", s.needs, if s.needs == 1 { "s" } else { "" });
-    put_str(buf, bar, 1 + left.chars().count() as u16, 0, &n, if s.needs > 0 { NEEDS } else { DIM }, s.needs > 0);
-    let title = "agent map";
-    put_str(buf, bar, area.width.saturating_sub(title.len() as u16 + 1), 0, title, DIM, false);
+    x = put(buf, bar, x, label, color, false, None) + 3;
+    // Most urgent first: on a narrow screen the row is clipped from the right.
+    let needs = format!(" ▲ {} need{} you ", s.needs, if s.needs == 1 { "s" } else { "" });
+    x = if s.needs > 0 {
+        put(buf, bar, x, &needs, BG, true, Some(NEEDS))
+    } else {
+        put(buf, bar, x, &needs, DIM, false, None)
+    } + 3;
+    for (text, color) in [
+        (format!("● {} working", s.working), WORKING),
+        (format!("○ {} idle", s.idle), IDLE),
+        (format!("✓ {} done", s.done), DONE),
+    ] {
+        x = put(buf, bar, x, &text, color, false, None) + 3;
+    }
+    let totals = format!("{} agents · {} sessions", s.agents, s.sessions);
+    let tx = area.width.saturating_sub(totals.chars().count() as u16 + 1);
+    if tx > x + 1 {
+        put(buf, bar, tx, &totals, DIM, false, None);
+    }
+}
+
+/// Keys as key-caps, or a message in their place.
+fn hint_bar(buf: &mut Buffer, area: Rect, hint: &str) {
+    let bar = Rect { y: area.y + area.height - 1, height: 1, ..area };
+    fill_row(buf, bar, PANEL);
+    if !hint.is_empty() {
+        put(buf, bar, 1, &clip(hint, area.width as usize - 2), DIM, false, None);
+        return;
+    }
+    let mut x = 1;
+    for (k, label) in KEYS {
+        x = put(buf, bar, x, &format!(" {k} "), TEXT, true, Some(CAP)) + 1;
+        x = put(buf, bar, x, label, DIM, false, None) + 2;
+    }
 }
 
 /// The map area plus its scroll. Coordinates in are layout coordinates.
@@ -251,6 +341,7 @@ enum Edges {
     Round,
     Square,
     Double,
+    Heavy,
 }
 
 impl Canvas<'_> {
@@ -280,10 +371,38 @@ impl Canvas<'_> {
         self.put_on(x, y, ch, color, bold, None);
     }
 
-    fn text(&mut self, x: u16, y: u16, s: &str, color: Color, bold: bool) {
-        for (i, ch) in s.chars().enumerate() {
-            self.put(x + i as u16, y, ch, color, bold);
+    /// Write `s` from `x`; returns the column after it.
+    fn text(&mut self, x: u16, y: u16, s: &str, color: Color, bold: bool) -> u16 {
+        let mut i = 0;
+        for ch in s.chars() {
+            self.put(x + i, y, ch, color, bold);
+            i += 1;
         }
+        x + i
+    }
+
+    /// The session name in bold, then its agent count and a red `▲n` when someone in it needs
+    /// you. The box is only as wide as `session_title` asks for, so the count goes first when
+    /// the room runs out and the `▲n` last.
+    fn session_title(&mut self, l: &Layout, s: &SessionBox) {
+        let agents: Vec<&Node> = l.nodes.iter().filter(|n| n.kind == Kind::Agent && n.key.session == s.name).collect();
+        let needs = agents.iter().filter(|n| n.state == State::NeedsInput).count();
+        let name = format!(" {}", s.name);
+        let count = format!(" · {} agent{}", agents.len(), if agents.len() == 1 { "" } else { "s" });
+        let alert = if needs > 0 { format!("  ▲{needs}") } else { String::new() };
+        let len = |t: &str| t.chars().count();
+        let room = s.rect.w.saturating_sub(4) as usize;
+        let show_count = len(&name) + len(&count) + len(&alert) < room;
+        let show_alert = len(&name) + len(&alert) < room;
+        let (x, y) = (s.rect.x + 2, s.rect.y);
+        let mut x = self.text(x, y, &name, TEXT, true);
+        if show_count {
+            x = self.text(x, y, &count, DIM, false);
+        }
+        if show_alert {
+            x = self.text(x, y, &alert, NEEDS, true);
+        }
+        self.text(x, y, " ", DIM, false);
     }
 
     fn frame(&mut self, r: LRect, edges: Edges, color: Color, bg: Option<Color>) {
@@ -291,6 +410,7 @@ impl Canvas<'_> {
             Edges::Round => ('╭', '╮', '╰', '╯', '─', '│'),
             Edges::Square => ('┌', '┐', '└', '┘', '─', '│'),
             Edges::Double => ('╔', '╗', '╚', '╝', '═', '║'),
+            Edges::Heavy => ('┏', '┓', '┗', '┛', '━', '┃'),
         };
         for x in r.x + 1..r.x + r.w - 1 {
             self.put_on(x, r.y, h, color, false, bg);
@@ -394,18 +514,21 @@ impl Canvas<'_> {
         }
     }
 
-    fn node(&mut self, n: &Node, selected: bool, flashing: bool) {
+    /// A card: a fill tinted by its state, a frame, a bold title and its lines. `spin` replaces
+    /// the still `●` of a working node.
+    fn node(&mut self, n: &Node, selected: bool, flashing: bool, spin: Option<char>) {
         let r = n.rect;
         let color = state_color(&n.state);
-        let bg = selected.then_some(SEL_BG);
+        let needs = n.state == State::NeedsInput;
+        let bg = Some(card_bg(&n.state, selected));
         let border = if selected {
             TEXT
         } else if flashing {
             FLASH
-        } else if n.state == State::NeedsInput {
+        } else if needs {
             color
         } else {
-            dim(color)
+            mix(color, BG, 0.55)
         };
         for y in r.y..r.y + r.h {
             for x in r.x..r.x + r.w {
@@ -414,23 +537,36 @@ impl Canvas<'_> {
         }
         let edges = if selected {
             Edges::Double
+        } else if needs {
+            Edges::Heavy
         } else if n.kind == Kind::Subagent {
             Edges::Round
         } else {
             Edges::Square
         };
         self.frame(r, edges, border, bg);
-        let title = format!(" {} {} ", glyph(&n.state), clip(&n.title, r.w as usize - 6));
+        let g = match spin {
+            Some(c) if n.state == State::Working => c,
+            _ => glyph(&n.state),
+        };
+        let title = format!(" {} {} ", g, clip(&n.title, r.w as usize - 6));
         for (i, ch) in title.chars().enumerate() {
-            self.put_on(r.x + 1 + i as u16, r.y, ch, if flashing && !selected { FLASH } else { TEXT }, selected || flashing, bg);
+            self.put_on(r.x + 1 + i as u16, r.y, ch, if flashing && !selected { FLASH } else { TEXT }, true, bg);
         }
-        self.put_on(r.x + 2, r.y, glyph(&n.state), color, false, bg);
+        self.put_on(r.x + 2, r.y, g, color, true, bg);
         for (i, line) in n.lines.iter().enumerate() {
+            // The state word takes the state's colour; a line that says something else does not.
+            let c = if i == 0 && n.kind == Kind::Agent && line == n.state.label() { color } else { DIM };
             for (j, ch) in clip(line, r.w as usize - 4).chars().enumerate() {
-                self.put_on(r.x + 2 + j as u16, r.y + 1 + i as u16, ch, DIM, false, bg);
+                self.put_on(r.x + 2 + j as u16, r.y + 1 + i as u16, ch, c, false, bg);
             }
         }
     }
+}
+
+/// A card's fill: a faint tint of its state colour, stronger when selected.
+fn card_bg(s: &State, selected: bool) -> Color {
+    mix(state_color(s), BG, if selected { 0.22 } else { 0.09 })
 }
 
 /// Box-drawing glyph by direction mask (N=1, E=2, S=4, W=8).
@@ -443,12 +579,17 @@ const HEAVY: [char; 16] = [
     ' ', '╹', '╺', '┗', '╻', '┃', '┏', '┣', '╸', '┛', '━', '┻', '┓', '┫', '┳', '╋',
 ];
 
+/// `a` at `t` = 1.0, `b` at `t` = 0.0, a straight mix between.
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let (Color::Rgb(r, g, bl), Color::Rgb(r2, g2, b2)) = (a, b) else { return a };
+    let t = t.clamp(0.0, 1.0);
+    let m = |hi: u8, lo: u8| (lo as f32 + (hi as f32 - lo as f32) * t).round() as u8;
+    Color::Rgb(m(r, r2), m(g, g2), m(bl, b2))
+}
+
 /// `color` at full strength for `alpha` 1.0, fading toward the faint grey as it drops.
 pub fn fade_to(color: Color, alpha: f32) -> Color {
-    let (Color::Rgb(r, g, b), Color::Rgb(fr, fg, fb)) = (color, FAINT) else { return color };
-    let a = alpha.clamp(0.0, 1.0);
-    let mix = |hi: u8, lo: u8| (lo as f32 + (hi as f32 - lo as f32) * a).round() as u8;
-    Color::Rgb(mix(r, fr), mix(g, fg), mix(b, fb))
+    mix(color, FAINT, alpha)
 }
 
 /// Add the line between two corner points to the mask. The first cell only points toward
@@ -492,13 +633,6 @@ fn printable(ch: char) -> char {
     if ch.is_control() { ' ' } else { ch }
 }
 
-fn dim(c: Color) -> Color {
-    match c {
-        Color::Rgb(r, g, b) => Color::Rgb((r as u16 * 7 / 10) as u8, (g as u16 * 7 / 10) as u8, (b as u16 * 7 / 10) as u8),
-        other => other,
-    }
-}
-
 fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
@@ -507,17 +641,32 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
-fn put_str(buf: &mut Buffer, row: Rect, x: u16, y: u16, s: &str, color: Color, bold: bool) {
+/// Paint a whole row's background, keeping what is written in it.
+fn fill_row(buf: &mut Buffer, row: Rect, bg: Color) {
+    for x in row.x..row.x + row.width {
+        buf[(x, row.y)].set_style(Style::default().bg(bg));
+    }
+}
+
+/// Write `s` into `row` from column `x`, clipped at the row's end; returns the column after it.
+/// With no `bg` the cell keeps the background it already has.
+fn put(buf: &mut Buffer, row: Rect, x: u16, s: &str, color: Color, bold: bool, bg: Option<Color>) -> u16 {
     let mut st = Style::default().fg(color);
     if bold {
         st = st.add_modifier(Modifier::BOLD);
     }
-    for (i, ch) in s.chars().map(printable).enumerate() {
-        let (cx, cy) = (row.x + x + i as u16, row.y + y);
-        if cx < row.x + row.width && cy < row.y + row.height {
-            buf[(cx, cy)].set_char(ch).set_style(st);
-        }
+    if let Some(bg) = bg {
+        st = st.bg(bg);
     }
+    let mut i = 0;
+    for ch in s.chars().map(printable) {
+        let cx = row.x + x + i;
+        if cx < row.x + row.width {
+            buf[(cx, row.y)].set_char(ch).set_style(st);
+        }
+        i += 1;
+    }
+    x + i
 }
 
 /// The buffer as plain text, one line per row, for `--once` and tests.
@@ -540,24 +689,32 @@ mod tests {
     const FIXTURE: &str = include_str!("../../tests/agents_fixture.json");
     const GOLDEN: &str = include_str!("../../tests/golden/agents_frame.txt");
 
+    fn picked() -> Detail {
+        Detail { state: State::Working, subagent: false, title: "picked".into(), fields: vec![("info", "line".into())] }
+    }
+
+    fn buffer_with(cols: u16, sel: Option<usize>) -> (Buffer, Layout) {
+        let l = layout(&parse(FIXTURE).unwrap(), cols);
+        let area = Rect::new(0, 0, cols, l.height + CHROME);
+        let mut buf = Buffer::empty(area);
+        let detail = sel.map(|_| picked());
+        draw(&mut buf, area, &l, &View { sel, detail, ..View::plain("") });
+        (buf, l)
+    }
+
     pub fn frame(cols: u16) -> String {
         frame_with(cols, None)
     }
 
     pub fn frame_with(cols: u16, sel: Option<usize>) -> String {
-        let l = layout(&parse(FIXTURE).unwrap(), cols);
-        let area = Rect::new(0, 0, cols, l.height + CHROME);
-        let mut buf = Buffer::empty(area);
-        let detail = sel.map(|_| ("● picked".to_string(), "info line".to_string()));
-        draw(&mut buf, area, &l, &View { scroll: 0, sel, detail, flash: &[], link: Link::Static, hint: "q quit", feed: None, wires: &[], cross: &[] });
-        to_text(&buf)
+        to_text(&buffer_with(cols, sel).0)
     }
 
     #[test]
     fn the_selected_card_gets_a_double_border_and_the_detail_panel() {
         let t = frame_with(118, Some(0));
         assert!(t.contains('╔') && t.contains('╝'));
-        assert!(t.contains("● picked") && t.contains("info line") && t.contains(BUTTON));
+        assert!(t.contains("● WORKING") && t.contains("picked") && t.contains("info line") && t.contains(BUTTON.trim()));
         assert_eq!(t.matches('╔').count(), 1);
     }
 
@@ -571,11 +728,11 @@ mod tests {
     fn the_jump_button_position_matches_where_it_is_drawn() {
         let l = layout(&parse(FIXTURE).unwrap(), 118);
         let (w, h) = (118, l.height + CHROME);
-        let t = frame_with(118, Some(0));
+        let (buf, _) = buffer_with(118, Some(0));
         let (bx, by, bw) = button_at(w, h, CHROME);
-        let row: Vec<char> = t.lines().nth(by as usize).unwrap().chars().collect();
-        let got: String = row[bx as usize..(bx + bw) as usize].iter().collect();
+        let got: String = (bx..bx + bw).map(|x| buf[(x, by)].symbol().to_string()).collect();
         assert_eq!(got, BUTTON);
+        assert_eq!(buf[(bx, by)].bg, WORKING, "the button is a filled key-cap");
     }
 
     #[test]
@@ -584,8 +741,8 @@ mod tests {
         let l = layout(&parse(json).unwrap(), 118);
         let area = Rect::new(0, 0, 118, l.height + CHROME);
         let mut buf = Buffer::empty(area);
-        let detail = Some(("a\nb".to_string(), "c\td".to_string()));
-        draw(&mut buf, area, &l, &View { scroll: 0, sel: Some(0), detail, flash: &[0], link: Link::Live, hint: "x\ny", feed: None, wires: &[], cross: &[] });
+        let detail = Some(Detail { state: State::Other("a\nb".into()), subagent: false, title: "a\nb".into(), fields: vec![("x", "c\td".into())] });
+        draw(&mut buf, area, &l, &View { sel: Some(0), detail, flash: &[0], link: Link::Live, hint: "x\ny", spin: Some(1), ..View::plain("") });
         assert!(to_text(&buf).contains("two lines"));
     }
 
@@ -603,7 +760,75 @@ mod tests {
     #[test]
     fn top_bar_counts_agents_not_subagents() {
         let t = frame(118);
-        assert!(t.lines().next().unwrap().contains("17 agents · 6 sessions · ▲ 2 need you"), "{}", t.lines().next().unwrap());
+        let bar = t.lines().next().unwrap();
+        assert!(bar.contains("17 agents · 6 sessions") && bar.contains("▲ 2 need you"), "{bar}");
+        let s = summary(&layout(&parse(FIXTURE).unwrap(), 118));
+        assert_eq!(s.working + s.idle + s.done + s.needs, s.agents, "every fixture agent has a known state");
+        assert!(bar.contains(&format!("● {} working", s.working)) && bar.contains(&format!("✓ {} done", s.done)), "{bar}");
+    }
+
+    #[test]
+    fn a_narrow_top_bar_drops_the_totals_before_the_needs_pill() {
+        let l = layout(&parse(FIXTURE).unwrap(), 70);
+        let area = Rect::new(0, 0, 70, l.height + CHROME);
+        let mut buf = Buffer::empty(area);
+        draw(&mut buf, area, &l, &View::plain(""));
+        let bar = to_text(&buf).lines().next().unwrap().to_string();
+        assert!(bar.contains("▲ 2 need you") && !bar.contains("sessions"), "{bar}");
+    }
+
+    /// Colours are not in the text goldens, so the ones that carry meaning are checked here.
+    #[test]
+    fn needs_you_is_red_and_the_selection_is_filled() {
+        let (buf, l) = buffer_with(118, Some(0));
+        let at = |x: u16, y: u16| &buf[(x, y + 1)];
+        let needs = l.nodes.iter().find(|n| n.state == State::NeedsInput).unwrap().rect;
+        assert_eq!(at(needs.x, needs.y).symbol(), "┏");
+        assert_eq!(at(needs.x, needs.y).fg, NEEDS);
+        let sel = l.nodes[0].rect;
+        assert_eq!(at(sel.x + 1, sel.y + 1).bg, card_bg(&l.nodes[0].state, true));
+        let other = l.nodes[1].rect;
+        assert_eq!(at(other.x + 1, other.y + 1).bg, card_bg(&l.nodes[1].state, false));
+        let bar = &buf.content[..118];
+        assert!(bar.iter().any(|c| c.symbol() == "▲" && c.bg == NEEDS), "the top bar's needs pill is solid red");
+    }
+
+    #[test]
+    fn the_spinner_turns_working_glyphs_and_leaves_the_rest() {
+        let l = layout(&parse(FIXTURE).unwrap(), 118);
+        let area = Rect::new(0, 0, 118, l.height + CHROME);
+        let mut buf = Buffer::empty(area);
+        draw(&mut buf, area, &l, &View { spin: Some(0), ..View::plain("") });
+        let glyph_at = |n: &Node| buf[(n.rect.x + 2, n.rect.y + 1)].symbol().chars().next().unwrap();
+        for (i, n) in l.nodes.iter().enumerate() {
+            let want = if n.state == State::Working { SPIN[i % SPIN.len()] } else { glyph(&n.state) };
+            assert_eq!(glyph_at(n), want, "{}", n.title);
+        }
+    }
+
+    #[test]
+    fn a_session_title_keeps_the_alert_when_the_count_does_not_fit() {
+        let json = r#"{"agents":[{"session":"z","window_id":"w1","name":"x","state":"needs_input"}]}"#;
+        let l = layout(&parse(json).unwrap(), 118);
+        let area = Rect::new(0, 0, 118, l.height + CHROME);
+        let mut buf = Buffer::empty(area);
+        draw(&mut buf, area, &l, &View::plain(""));
+        let row = to_text(&buf).lines().nth(1).unwrap().to_string();
+        assert!(row.contains(" z") && row.contains("▲1"), "{row}");
+    }
+
+    #[test]
+    fn the_hint_bar_shows_every_key_or_a_message() {
+        let t = frame(118);
+        let last = t.lines().last().unwrap();
+        for (k, label) in KEYS {
+            assert!(last.contains(&format!(" {k}  {label}")), "{k} missing from {last}");
+        }
+        let l = layout(&parse(FIXTURE).unwrap(), 118);
+        let area = Rect::new(0, 0, 118, l.height + CHROME);
+        let mut buf = Buffer::empty(area);
+        draw(&mut buf, area, &l, &View::plain("refreshed"));
+        assert!(to_text(&buf).lines().last().unwrap().contains("refreshed"));
     }
 
     #[test]
@@ -617,7 +842,7 @@ mod tests {
         let feed = app.feed();
         let area = Rect::new(0, 0, 118, l.height + chrome(true));
         let mut buf = Buffer::empty(area);
-        draw(&mut buf, area, &l, &View { feed: Some(&feed), wires: &wires, cross: &cross, ..View::plain("q quit") });
+        draw(&mut buf, area, &l, &View { feed: Some(&feed), wires: &wires, cross: &cross, ..View::plain("") });
         let got = to_text(&buf);
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/agents_frame_mail.txt");
         if std::env::var("UPDATE_GOLDEN").is_ok() {
