@@ -272,6 +272,10 @@ enum Command {
         /// Show where each click lands in the hint bar
         #[arg(long)]
         debug_clicks: bool,
+        /// With `--once`: also draw the interaction feed from a `read-agent-messages --json` file,
+        /// as it would look just after the newest message
+        #[arg(long, requires = "once")]
+        mail_file: Option<PathBuf>,
         /// Width in columns for `--once`
         #[arg(long, default_value_t = 118)]
         width: u16,
@@ -357,10 +361,10 @@ fn run(cli: Cli) -> Result<i32> {
             )?;
             Ok(0)
         }
-        Command::Agents { file, once, debug_clicks, width } => {
+        Command::Agents { file, once, debug_clicks, mail_file, width } => {
             let source = agents::Source::new(file);
             if once {
-                agents::once(&source, width)?;
+                agents::once(&source, width, mail_file.as_deref())?;
             } else {
                 agents::live(&source, debug_clicks)?;
             }

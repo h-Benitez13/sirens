@@ -142,6 +142,7 @@ impl Ranks {
     }
 }
 
+#[cfg(test)]
 pub fn layout(agents: &[Agent], cols: u16) -> Layout {
     layout_ranked(agents, cols, &Ranks::default())
 }

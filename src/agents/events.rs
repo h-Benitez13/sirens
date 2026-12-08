@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 /// The event types worth asking for. `agent-activity` is chatty (every tool call), so it is
 /// filtered again in `classify`.
 pub const TYPES: &str = "window-created,window-closed,window-exit,window-retitled,\
-agent-state,agent-activity,session-created,session-closed";
+agent-state,agent-activity,agent-message,session-created,session-closed";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -18,6 +18,8 @@ pub enum Kind {
     Ack,
     /// Something the map shows may have changed.
     Change,
+    /// A message arrived in this session. Its text is not in the event; read the ring.
+    Mail(String),
     /// tuios could not replay everything we missed. Read the state again.
     Gap,
     /// Not worth a read.
@@ -29,6 +31,9 @@ pub struct Line {
     pub kind: Kind,
     pub seq: Option<u64>,
     pub boot: Option<String>,
+    /// A state change may mean an ask was sent (asks make no event of their own), so
+    /// `agent-state` names the session whose mail ring is worth a look.
+    pub ring: Option<String>,
 }
 
 /// Read one line of the stream. `None` if it is not JSON.
@@ -36,9 +41,15 @@ pub fn classify(line: &str) -> Option<Line> {
     let v: Value = serde_json::from_str(line).ok()?;
     let seq = v.get("seq").and_then(Value::as_u64);
     let boot = v.get("boot_id").and_then(Value::as_str).map(str::to_string);
+    let session = v.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    let ring = if v.get("type").and_then(Value::as_str) == Some("agent-state") { session } else { None };
     let kind = match v.get("type").and_then(Value::as_str)? {
         "subscribed" => Kind::Ack,
         "gap" => Kind::Gap,
+        "agent-message" => match v.get("session").and_then(Value::as_str) {
+            Some(s) if !s.is_empty() => Kind::Mail(s.to_string()),
+            _ => Kind::Change, // no session named: read everything
+        },
         "window-created" | "window-closed" | "window-exit" | "window-retitled" | "agent-state"
         | "session-created" | "session-closed" => Kind::Change,
         // Every tool call and prompt arrives as agent-activity. Only a subagent starting or
@@ -49,7 +60,7 @@ pub fn classify(line: &str) -> Option<Line> {
         },
         _ => Kind::Ignore,
     };
-    Some(Line { kind, seq, boot })
+    Some(Line { kind, seq, boot, ring })
 }
 
 /// Folds a burst of signals into one read: wait for a quiet moment, but never longer than
@@ -132,6 +143,21 @@ mod tests {
     #[test]
     fn an_activity_line_with_no_entry_is_ignored_not_a_crash() {
         assert_eq!(kind(r#"{"type":"agent-activity","seq":1}"#), Kind::Ignore);
+    }
+
+    #[test]
+    fn a_message_event_names_the_session_whose_ring_to_read() {
+        let l = classify(r#"{"type":"agent-message","seq":9,"boot_id":"b","session":"alpha","window":"w"}"#).unwrap();
+        assert_eq!(l.kind, Kind::Mail("alpha".into()));
+        assert_eq!(kind(r#"{"type":"agent-message","seq":9}"#), Kind::Change, "no session: read everything");
+    }
+
+    #[test]
+    fn state_events_carry_their_session_for_the_ask_trigger() {
+        let l = classify(r#"{"type":"agent-state","seq":3,"session":"beta","window":"w"}"#).unwrap();
+        assert_eq!((l.kind, l.ring.as_deref()), (Kind::Change, Some("beta")));
+        let m = classify(r#"{"type":"window-created","seq":3,"session":"beta"}"#).unwrap();
+        assert_eq!(m.ring, None, "only agent-state is an ask hint");
     }
 
     #[test]

@@ -1,12 +1,53 @@
 //! State and decisions for the live map: what is selected, where a click lands, what a
 //! jump runs. No terminal I/O here, so all of it is tested without a TTY.
 
+use super::interactions::{Interaction, MailKind};
 use super::layout::{layout_ranked, Kind, Layout, Node, Ranks};
 use super::model::{Agent, Key, State};
-use super::render::{button_at, CHROME};
+use super::render::{self, button_at, FeedRow, Wire, FEED_ENTRIES, FEED_MIN_HEIGHT, FEED_ROWS};
+use super::route::{route, Grid, Path};
 use super::stream::Link;
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+/// Interactions kept. The mail ring holds 256 per session; the map needs far fewer.
+const KEEP: usize = 200;
+const SECOND: u64 = 1_000_000_000;
+/// A message line is drawn this long, fading, and then it is gone. Its feed row stays.
+pub const LINE_LIFE: u64 = 60 * SECOND;
+/// A line fades from full to its dimmest over this long.
+const FADE: u64 = 30 * SECOND;
+
+/// Brightness of a line this old: 1.0 when sent, 0.2 from 30 s on.
+pub fn fade(age_ns: u64) -> f32 {
+    (1.0 - 0.85 * (age_ns as f32 / FADE as f32).min(1.0)).max(0.2)
+}
+
+/// Routes already found. They are kept while the layout stays the same, so a line does not
+/// move when another is added or one fades out.
+#[derive(Default)]
+struct Routes {
+    fingerprint: u64,
+    grid: Option<Grid>,
+    messages: HashMap<(String, String), Option<Rc<Path>>>,
+    spawns: HashMap<(String, String), Option<Rc<Path>>>,
+}
+
+/// Changes whenever a card or session box moves or resizes.
+fn fingerprint(l: &Layout) -> u64 {
+    let mut h = DefaultHasher::new();
+    (l.width, l.height).hash(&mut h);
+    for n in &l.nodes {
+        (n.rect.x, n.rect.y, n.rect.w, n.rect.h, &n.key.window, &n.sub).hash(&mut h);
+    }
+    for s in &l.sessions {
+        (s.rect.x, s.rect.y, s.rect.w, s.rect.h).hash(&mut h);
+    }
+    h.finish()
+}
 
 /// How long a changed card stays highlighted.
 const FLASH: Duration = Duration::from_millis(1500);
@@ -52,6 +93,16 @@ pub struct App {
     /// False until the first list arrives. The first list is not a change, so nothing flashes.
     loaded: bool,
     flash: HashMap<NodeId, Instant>,
+    /// Messages and asks, oldest first, deduplicated by id.
+    interactions: Vec<Interaction>,
+    seen: HashSet<String>,
+    /// The clock for fades and ages, unix nanoseconds. The event loop sets it; tests set it.
+    pub now_ns: u64,
+    /// `i`: draw message lines.
+    pub show_lines: bool,
+    /// `f`: show the feed (it also hides itself on a short terminal).
+    pub show_feed: bool,
+    routes: Routes,
 }
 
 impl App {
@@ -68,7 +119,149 @@ impl App {
             next_rank: 0,
             loaded: false,
             flash: HashMap::new(),
+            interactions: Vec::new(),
+            seen: HashSet::new(),
+            now_ns: 0,
+            show_lines: true,
+            // Off here so a bare `App` is the plain map. The live loop turns it on.
+            show_feed: false,
+            routes: Routes::default(),
         }
+    }
+
+    /// The lines to draw: message lines (empty when `i` turned them off) and spawn lines
+    /// between sessions. Routes are found once per layout and kept.
+    pub fn wires(&mut self, l: &Layout) -> (Vec<Wire>, Vec<Rc<Path>>) {
+        let fp = fingerprint(l);
+        if self.routes.fingerprint != fp || self.routes.grid.is_none() {
+            self.routes = Routes { fingerprint: fp, grid: Some(Grid::from_layout(l)), ..Routes::default() };
+        }
+        let card = |window: &str| l.nodes.iter().position(|n| n.kind == Kind::Agent && n.key.window == window);
+
+        // Spawn lines: a child whose parent is in another session.
+        let mut cross = Vec::new();
+        for a in &self.agents {
+            let Some(p) = a.parent.as_ref().filter(|p| p.session != a.key.session) else { continue };
+            let (Some(from), Some(to)) = (card(&p.window), card(&a.key.window)) else { continue };
+            let key = (p.window.clone(), a.key.window.clone());
+            let grid = self.routes.grid.as_ref().expect("grid set above");
+            let found = self
+                .routes
+                .spawns
+                .entry(key)
+                .or_insert_with(|| route(grid, l.nodes[from].rect, l.nodes[to].rect, &HashSet::new()).map(Rc::new));
+            cross.extend(found.clone());
+        }
+
+        if !self.show_lines {
+            return (Vec::new(), cross);
+        }
+
+        // The newest message of each (sender, recipient) pair that is still young enough.
+        let mut order: Vec<(String, String)> = Vec::new();
+        let mut newest: HashMap<(String, String), &Interaction> = HashMap::new();
+        for i in &self.interactions {
+            if self.now_ns.saturating_sub(i.sent_at) >= LINE_LIFE || i.to_human() || i.from == i.to {
+                continue;
+            }
+            let pair = (i.from.clone(), i.to.clone());
+            if newest.insert(pair.clone(), i).is_none() {
+                order.push(pair);
+            }
+        }
+        let sel = self.index(l);
+        let mut wires = Vec::new();
+        for pair in order {
+            let i = newest[&pair];
+            let (Some(from), Some(to)) = (card(&i.from), card(&i.to)) else { continue };
+            if !self.routes.messages.contains_key(&pair) {
+                let used: HashSet<(u16, u16)> = newest
+                    .keys()
+                    .filter_map(|k| self.routes.messages.get(k))
+                    .flatten()
+                    .flat_map(|p| p.cells.iter().copied())
+                    .collect();
+                let grid = self.routes.grid.as_ref().expect("grid set above");
+                let found = route(grid, l.nodes[from].rect, l.nodes[to].rect, &used).map(Rc::new);
+                self.routes.messages.insert(pair.clone(), found);
+            }
+            let Some(Some(path)) = self.routes.messages.get(&pair) else { continue };
+            let mut alpha = fade(self.now_ns.saturating_sub(i.sent_at));
+            match sel {
+                Some(s) if s == from || s == to => alpha = alpha.max(0.65),
+                Some(_) => alpha *= 0.5,
+                None => {}
+            }
+            wires.push(Wire { path: path.clone(), alpha, dashed: !i.proven, ask: i.kind == MailKind::Ask });
+        }
+        (wires, cross)
+    }
+
+    /// Add messages from a ring read. Ones already known are skipped. Returns how many were new.
+    pub fn add_interactions(&mut self, incoming: Vec<Interaction>) -> usize {
+        let mut added = 0;
+        for i in incoming {
+            if self.seen.insert(i.id.clone()) {
+                self.interactions.push(i);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.interactions.sort_by_key(|i| i.sent_at);
+            let extra = self.interactions.len().saturating_sub(KEEP);
+            self.interactions.drain(..extra);
+        }
+        added
+    }
+
+    pub fn interactions(&self) -> &[Interaction] {
+        &self.interactions
+    }
+
+    /// Whether the feed is on screen at this terminal height.
+    pub fn feed_visible(&self, height: u16) -> bool {
+        self.show_feed && height >= FEED_MIN_HEIGHT
+    }
+
+    /// Rows the screen gives to things other than the map.
+    pub fn chrome(&self, height: u16) -> u16 {
+        render::chrome(self.feed_visible(height))
+    }
+
+    fn agent_by_window(&self, window: &str) -> Option<&Agent> {
+        // Window ids are unique across sessions, so a sender in another session still resolves.
+        self.agents.iter().find(|a| a.key.window == window)
+    }
+
+    /// The feed, newest first. Ages are measured against `now_ns`.
+    pub fn feed(&self) -> Vec<FeedRow> {
+        let selected = self.sel.as_ref().map(|(k, _)| k);
+        self.interactions
+            .iter()
+            .rev()
+            .take(FEED_ENTRIES)
+            .map(|i| {
+                let from = self.agent_by_window(&i.from);
+                let to = if i.to_human() { None } else { self.agent_by_window(&i.to) };
+                let name = |a: Option<&Agent>, label: &str, id: &str| match a {
+                    Some(a) => a.name.clone(),
+                    None if !label.is_empty() => label.to_string(),
+                    None => id.chars().take(8).collect(),
+                };
+                let age = self.now_ns.saturating_sub(i.sent_at);
+                FeedRow {
+                    age: age_text(age),
+                    from: name(from, &i.from_label, &i.from),
+                    to: if i.to_human() { "you".into() } else { name(to, &i.to_label, &i.to) },
+                    kind: i.kind,
+                    proven: i.proven,
+                    from_gone: from.is_none(),
+                    to_gone: !i.to_human() && to.is_none(),
+                    on_map: age < LINE_LIFE && from.is_some() && to.is_some(),
+                    hot: selected.is_some_and(|k| Some(k) == from.map(|a| &a.key) || Some(k) == to.map(|a| &a.key)),
+                }
+            })
+            .collect()
     }
 
     pub fn layout(&self, width: u16) -> Layout {
@@ -151,24 +344,25 @@ impl App {
         self.sel = Some(l.nodes[i].id());
     }
 
-    pub fn page(height: u16) -> u16 {
-        height.saturating_sub(CHROME)
+    /// Rows of the map on screen.
+    pub fn page(&self, height: u16) -> u16 {
+        height.saturating_sub(self.chrome(height))
     }
 
-    pub fn max_scroll(l: &Layout, height: u16) -> u16 {
-        l.height.saturating_sub(Self::page(height))
+    pub fn max_scroll(&self, l: &Layout, height: u16) -> u16 {
+        l.height.saturating_sub(self.page(height))
     }
 
     /// Scroll just enough to show the selected node.
     pub fn follow(&mut self, l: &Layout, height: u16) {
         let Some(i) = self.index(l) else { return };
-        let (r, page) = (l.nodes[i].rect, Self::page(height));
+        let (r, page) = (l.nodes[i].rect, self.page(height));
         if r.y < self.scroll {
             self.scroll = r.y;
         } else if r.y + r.h > self.scroll + page {
             self.scroll = r.y + r.h - page;
         }
-        self.scroll = self.scroll.min(Self::max_scroll(l, height));
+        self.scroll = self.scroll.min(self.max_scroll(l, height));
     }
 
     pub fn move_dir(&mut self, l: &Layout, d: Dir) {
@@ -213,16 +407,22 @@ impl App {
     /// Where on the map a screen cell falls, as layout coordinates. `None` outside the map.
     fn to_layout(&self, col: u16, row: u16, height: u16) -> Option<(u16, u16)> {
         let ry = row.checked_sub(1)?;
-        (ry < Self::page(height)).then_some((col, ry + self.scroll))
+        (ry < self.page(height)).then_some((col, ry + self.scroll))
     }
 
     /// A left click at a screen cell. First click selects; a click on the selected node, or
     /// on the jump button, asks for a jump.
     pub fn click(&mut self, l: &Layout, col: u16, row: u16, size: (u16, u16)) -> Action {
         let (w, h) = size;
-        let (bx, by, bw) = button_at(w, h);
+        let (bx, by, bw) = button_at(w, h, self.chrome(h));
         if self.sel.is_some() && row == by && col >= bx && col < bx + bw {
             return self.jump(l);
+        }
+        if self.feed_visible(h) {
+            let top = render::feed_top(h);
+            if row > top && row < top + FEED_ROWS {
+                return self.click_feed(l, (row - top - 1) as usize, h);
+            }
         }
         let hit = self
             .to_layout(col, row, h)
@@ -241,6 +441,20 @@ impl App {
             }
             None => Action::None,
         }
+    }
+
+    /// A click on a feed row selects the card that sent it.
+    fn click_feed(&mut self, l: &Layout, row: usize, height: u16) -> Action {
+        let Some(i) = self.interactions.iter().rev().take(FEED_ENTRIES).nth(row) else { return Action::None };
+        let from = i.from.clone();
+        match self.agent_by_window(&from).map(|a| a.key.clone()) {
+            Some(key) => {
+                self.sel = Some((key, None));
+                self.follow(l, height);
+            }
+            None => self.say("that sender's pane is gone", Some(Duration::from_secs(3))),
+        }
+        Action::None
     }
 
     /// Enter: jump to the selected node's pane.
@@ -290,6 +504,17 @@ impl App {
                 )
             }
         })
+    }
+}
+
+/// "34s ago". A message dated after `now` (clocks differ) reads as "now".
+fn age_text(ns: u64) -> String {
+    let s = ns / SECOND;
+    match s {
+        0 => "now".into(),
+        1..=59 => format!("{s}s ago"),
+        60..=3599 => format!("{}m ago", s / 60),
+        _ => format!("{}h ago", s / 3600),
     }
 }
 
@@ -430,7 +655,7 @@ mod tests {
     #[test]
     fn first_click_selects_second_click_jumps() {
         let (mut a, l) = app();
-        let size = (118, l.height + CHROME);
+        let size = (118, l.height + render::CHROME);
         let (c, r) = cell(&a, &l, "Docs sweep");
         assert_eq!(a.click(&l, c, r, size), Action::None);
         assert_eq!(title(&a, &l), "Docs sweep");
@@ -441,7 +666,7 @@ mod tests {
     #[test]
     fn a_click_on_empty_map_changes_nothing() {
         let (mut a, l) = app();
-        let size = (118, l.height + CHROME);
+        let size = (118, l.height + render::CHROME);
         a.select(&l, 0);
         assert_eq!(a.click(&l, 100, 5, size), Action::None);
         assert_eq!(a.index(&l), Some(0));
@@ -471,7 +696,7 @@ mod tests {
     fn the_jump_button_jumps_only_with_a_selection() {
         let (mut a, l) = app();
         let size = (118, 20);
-        let (bx, by, _) = button_at(size.0, size.1);
+        let (bx, by, _) = button_at(size.0, size.1, render::CHROME);
         assert_eq!(a.click(&l, bx + 1, by, size), Action::None);
         a.select(&l, 0);
         assert!(matches!(a.click(&l, bx + 1, by, size), Action::Jump(_)));
@@ -493,7 +718,7 @@ mod tests {
         a.select(&l, i);
         a.follow(&l, h);
         let r = l.nodes[i].rect;
-        assert!(r.y >= a.scroll && r.y + r.h <= a.scroll + App::page(h));
+        assert!(r.y >= a.scroll && r.y + r.h <= a.scroll + a.page(h));
     }
 
     #[test]
@@ -660,5 +885,248 @@ mod tests {
         let (head, info) = a.detail(&l).unwrap();
         assert!(head.contains("Migration review") && head.contains("idle"));
         assert!(info.contains("parent Schema migration") && info.contains("alpha"));
+    }
+
+    const RING: &str = include_str!("../../tests/ring_fixture.json");
+    /// The newest fixture message is 6 s after this.
+    const T0: u64 = 1_796_000_000_000_000_000;
+
+    fn mailed() -> (App, Layout) {
+        let (mut a, l) = app();
+        a.add_interactions(crate::agents::interactions::parse_ring(RING).unwrap());
+        a.now_ns = T0 + 10 * SECOND;
+        a.show_feed = true;
+        (a, l)
+    }
+
+    #[test]
+    fn the_same_message_read_twice_is_kept_once() {
+        let (mut a, _) = mailed();
+        let again = crate::agents::interactions::parse_ring(RING).unwrap();
+        assert_eq!(a.add_interactions(again), 0);
+        assert_eq!(a.interactions().len(), 8);
+    }
+
+    #[test]
+    fn only_the_newest_two_hundred_are_kept() {
+        let (mut a, _) = app();
+        let many = (0..250)
+            .map(|n| {
+                let mut i = crate::agents::interactions::parse_ring(RING).unwrap().remove(0);
+                i.id = format!("alpha:{n}");
+                i.sent_at = T0 + n;
+                i
+            })
+            .collect();
+        a.add_interactions(many);
+        assert_eq!(a.interactions().len(), 200);
+        assert_eq!(a.interactions()[0].sent_at, T0 + 50, "the oldest fifty went");
+    }
+
+    #[test]
+    fn the_feed_is_newest_first_and_seven_long() {
+        let (a, _) = mailed();
+        let f = a.feed();
+        assert_eq!(f.len(), 7);
+        assert_eq!(f[0].age, "4s ago");
+        assert_eq!((f[0].from.as_str(), f[0].to.as_str()), ("Closed pane", "Orchestrator"));
+    }
+
+    #[test]
+    fn a_closed_sender_is_a_gone_row_not_a_crash() {
+        let (a, _) = mailed();
+        let r = &a.feed()[0];
+        assert!(r.from_gone && !r.to_gone && !r.on_map);
+    }
+
+    #[test]
+    fn mail_to_the_person_reads_you_and_draws_no_line() {
+        let (a, _) = mailed();
+        let r = a.feed().into_iter().find(|r| r.to == "you").expect("the row to the person");
+        assert!(!r.to_gone && !r.on_map);
+        assert_eq!(r.from, "Research");
+    }
+
+    #[test]
+    fn a_message_between_two_live_panes_is_on_the_map_until_it_is_sixty_seconds_old() {
+        let (mut a, _) = mailed();
+        let find = |a: &App| a.feed().into_iter().find(|r| r.from == "Orchestrator" && r.to == "Login redirect fix").unwrap();
+        assert!(find(&a).on_map && !find(&a).from_gone);
+        a.now_ns = T0 + 61 * SECOND;
+        assert!(!find(&a).on_map, "faded out");
+    }
+
+    #[test]
+    fn an_unproven_sender_is_flagged() {
+        let (a, _) = mailed();
+        assert!(a.feed().iter().any(|r| r.from == "Scratch analysis" && !r.proven));
+        assert!(a.feed().iter().any(|r| r.from == "Orchestrator" && r.proven));
+    }
+
+    #[test]
+    fn ages_read_as_seconds_minutes_hours() {
+        assert_eq!(age_text(0), "now");
+        assert_eq!(age_text(34 * SECOND), "34s ago");
+        assert_eq!(age_text(125 * SECOND), "2m ago");
+        assert_eq!(age_text(7300 * SECOND), "2h ago");
+    }
+
+    #[test]
+    fn the_feed_hides_on_a_short_terminal_and_gives_the_rows_back() {
+        let (mut a, l) = mailed();
+        assert_eq!((a.chrome(40), a.chrome(30)), (render::CHROME + FEED_ROWS, render::CHROME));
+        a.show_feed = false;
+        assert_eq!(a.chrome(40), render::CHROME);
+        assert!(a.page(40) > 0 && l.height > 0);
+    }
+
+    #[test]
+    fn clicking_a_feed_row_selects_its_sender() {
+        let (mut a, l) = mailed();
+        let h = 50;
+        let top = render::feed_top(h);
+        // Row 0 is the newest (sender gone, says so); row 1 is Research -> you.
+        assert_eq!(a.click(&l, 20, top + 1, (118, h)), Action::None);
+        assert!(a.sel.is_none());
+        assert_eq!(a.message(), Some("that sender's pane is gone"));
+        a.click(&l, 20, top + 2, (118, h));
+        assert_eq!(title(&a, &l), "Research");
+    }
+
+    #[test]
+    fn the_selected_card_lights_up_its_feed_rows() {
+        let (mut a, l) = mailed();
+        a.select(&l, at(&l, "Orchestrator"));
+        let f = a.feed();
+        assert!(f.iter().filter(|r| r.hot).count() >= 3);
+        assert!(!f.iter().find(|r| r.from == "Research").unwrap().hot);
+    }
+
+    #[test]
+    fn the_drawn_feed_shows_names_and_never_a_message_body() {
+        let (a, l) = mailed();
+        let h = l.height + render::CHROME + FEED_ROWS;
+        let area = ratatui::layout::Rect::new(0, 0, 118, h);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let feed = a.feed();
+        let view = render::View { feed: Some(&feed), ..render::View::plain("hint") };
+        render::draw(&mut buf, area, &l, &view);
+        let t = render::to_text(&buf);
+        assert!(t.contains("RECENT INTERACTION") && t.contains("Orchestrator → Login redirect fix"), "{t}");
+        assert!(t.contains("claimed") && t.contains("(gone)") && t.contains("→ you"), "{t}");
+        assert!(!t.contains("SECRET"), "a message body reached the screen");
+        assert!(!format!("{:?}", a.interactions()).contains("SECRET"));
+    }
+
+    fn lit(a: &mut App, l: &Layout) -> (Vec<Wire>, Vec<Rc<Path>>) {
+        a.wires(l)
+    }
+
+    #[test]
+    fn a_line_fades_from_full_to_a_fifth_over_thirty_seconds() {
+        assert_eq!(fade(0), 1.0);
+        assert!((fade(15 * SECOND) - 0.575).abs() < 1e-3);
+        assert!((fade(30 * SECOND) - 0.2).abs() < 1e-6);
+        assert!((fade(50 * SECOND) - 0.2).abs() < 1e-6, "holds at the floor until it is gone");
+    }
+
+    #[test]
+    fn live_pairs_get_a_line_and_the_rest_do_not() {
+        let (mut a, l) = mailed();
+        let (wires, _) = lit(&mut a, &l);
+        // 1->2, 2->1, 11->1, 13->1, ask 1->12. Not: the 110 s old one, mail to the person, the closed sender.
+        assert_eq!(wires.len(), 5);
+        assert_eq!(wires.iter().filter(|w| w.dashed).count(), 1, "only the unproven sender is dashed");
+        assert_eq!(wires.iter().filter(|w| w.ask).count(), 1);
+    }
+
+    #[test]
+    fn every_message_line_stays_out_of_every_card() {
+        let (mut a, l) = mailed();
+        let (wires, cross) = lit(&mut a, &l);
+        for p in wires.iter().map(|w| &w.path).chain(cross.iter()) {
+            for c in &p.cells {
+                assert!(l.nodes.iter().all(|n| !n.rect.contains(c.0, c.1)), "{c:?} is inside a card");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_is_gone_after_sixty_seconds() {
+        let (mut a, l) = mailed();
+        // The newest message with two panes on the map is the ask at +4 s.
+        a.now_ns = T0 + 4 * SECOND + 59 * SECOND;
+        assert!(!lit(&mut a, &l).0.is_empty(), "the newest is 59 s old");
+        a.now_ns = T0 + 4 * SECOND + 61 * SECOND;
+        assert!(lit(&mut a, &l).0.is_empty());
+    }
+
+    #[test]
+    fn the_cross_session_child_gets_a_spawn_line_from_its_parent() {
+        let (mut a, l) = mailed();
+        let (_, cross) = lit(&mut a, &l);
+        assert_eq!(cross.len(), 1, "13 is the only child outside its parent's session");
+        let (from, to) = (l.nodes[at(&l, "Orchestrator")].rect, l.nodes[at(&l, "Carryover from alpha")].rect);
+        let (first, last) = (cross[0].cells[0], *cross[0].cells.last().unwrap());
+        let near = |r: crate::agents::layout::Rect, c: (u16, u16)| {
+            c.0 + 1 >= r.x && c.0 <= r.x + r.w && c.1 + 1 >= r.y && c.1 <= r.y + r.h
+        };
+        assert!(near(from, first) && near(to, last), "{first:?} {last:?}");
+    }
+
+    #[test]
+    fn turning_lines_off_keeps_the_spawn_line_and_drops_the_messages() {
+        let (mut a, l) = mailed();
+        a.show_lines = false;
+        let (wires, cross) = lit(&mut a, &l);
+        assert!(wires.is_empty());
+        assert_eq!(cross.len(), 1);
+    }
+
+    #[test]
+    fn selecting_a_card_holds_its_lines_up_and_dims_the_others() {
+        let (mut a, l) = mailed();
+        let plain: Vec<f32> = lit(&mut a, &l).0.iter().map(|w| w.alpha).collect();
+        a.select(&l, at(&l, "Spare")); // involved in nothing
+        let dimmed: Vec<f32> = lit(&mut a, &l).0.iter().map(|w| w.alpha).collect();
+        assert!(plain.iter().zip(&dimmed).all(|(p, d)| (d - p * 0.5).abs() < 1e-6));
+        a.now_ns = T0 + 4 * SECOND + 40 * SECOND; // every line at the floor, none gone yet
+        a.select(&l, at(&l, "Orchestrator"));
+        let held = lit(&mut a, &l).0;
+        assert!(held.iter().all(|w| w.alpha >= 0.65), "every line here touches the Orchestrator");
+    }
+
+    #[test]
+    fn a_new_message_does_not_move_lines_already_drawn() {
+        let (mut a, l) = mailed();
+        let before: Vec<_> = lit(&mut a, &l).0.iter().map(|w| w.path.cells.clone()).collect();
+        let mut extra = crate::agents::interactions::parse_ring(RING).unwrap().remove(1);
+        extra.id = "alpha:99".into();
+        extra.sent_at = T0 + 8 * SECOND;
+        extra.from = l.nodes[at(&l, "Docs sweep")].key.window.clone();
+        extra.to = l.nodes[at(&l, "Lint cleanup")].key.window.clone();
+        a.add_interactions(vec![extra]);
+        let after: Vec<_> = lit(&mut a, &l).0.iter().map(|w| w.path.cells.clone()).collect();
+        assert_eq!(after.len(), before.len() + 1);
+        for b in &before {
+            assert!(after.contains(b), "an existing line moved");
+        }
+    }
+
+    #[test]
+    fn the_drawn_map_has_heavy_lines_dashed_for_unproven_and_arrows_and_no_body() {
+        let (mut a, l) = mailed();
+        let (wires, cross) = lit(&mut a, &l);
+        let h = l.height + render::CHROME + FEED_ROWS;
+        let area = ratatui::layout::Rect::new(0, 0, 118, h);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let feed = a.feed();
+        let view = render::View { feed: Some(&feed), wires: &wires, cross: &cross, ..render::View::plain("hint") };
+        render::draw(&mut buf, area, &l, &view);
+        let t = render::to_text(&buf);
+        assert!(t.contains('━') && t.contains('┃'), "heavy lines");
+        assert!(t.contains('╏') || t.contains('╍'), "the unproven line is dashed");
+        assert!(['▼', '▲', '▶', '◀'].iter().any(|c| t.contains(*c)), "arrows");
+        assert!(!t.contains("SECRET"));
     }
 }
