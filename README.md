@@ -85,7 +85,7 @@ sirens does not create a pane. `watch` does not know Herdr, tmux, or iTerm. If y
 sirens agents
 ```
 
-A read-only map of every agent pane across your [tuios](https://github.com/Gaurav-Gosain/tuios) sessions: one node per agent, grouped by session, with spawn edges and running subagents under their parent. It reads `tuios list-agents --all-sessions --json` and nothing else. `r` refreshes, arrows scroll, `q` quits. It needs tuios on your PATH.
+A read-only map of every agent pane across your [tuios](https://github.com/Gaurav-Gosain/tuios) sessions: one node per agent, grouped by session, with spawn edges and running subagents under their parent. It updates itself: it listens to tuios's event stream (`tuios subscribe`) and re-reads `list-agents` once after each burst of changes, so a new agent, a closed pane, a state change or a subagent shows up with no key press, and cards that are already on screen stay where they are. If the stream drops it reconnects and re-reads. Select a card with arrows, Tab or a click; Enter or a second click jumps to its pane. `r` forces a read, `q` quits. It needs tuios on your PATH.
 
 `sirens agents --file list.json` reads a saved `list-agents` JSON file instead. `sirens agents --once` prints one text frame and exits, with `--width N` to pick the width.
 

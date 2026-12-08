@@ -123,20 +123,43 @@ pub fn session_title(name: &str) -> String {
     format!(" session · {name} ")
 }
 
+/// The order in which agents and sessions were first seen. A lower rank is placed first, so a
+/// new agent goes after the ones already on screen instead of shifting them. Anything without a
+/// rank ties, and ties fall back to window id and session name, which is slice 1's order.
+#[derive(Default, Clone, Debug)]
+pub struct Ranks {
+    pub agents: HashMap<Key, usize>,
+    pub sessions: HashMap<String, usize>,
+}
+
+impl Ranks {
+    fn agent(&self, k: &Key) -> usize {
+        self.agents.get(k).copied().unwrap_or(0)
+    }
+
+    fn session(&self, s: &str) -> usize {
+        self.sessions.get(s).copied().unwrap_or(0)
+    }
+}
+
 pub fn layout(agents: &[Agent], cols: u16) -> Layout {
+    layout_ranked(agents, cols, &Ranks::default())
+}
+
+pub fn layout_ranked(agents: &[Agent], cols: u16, ranks: &Ranks) -> Layout {
     let mut by_session: HashMap<&str, Vec<&Agent>> = HashMap::new();
     for a in agents {
         by_session.entry(a.key.session.as_str()).or_default().push(a);
     }
     let mut names: Vec<&str> = by_session.keys().copied().collect();
-    names.sort_unstable();
+    names.sort_by_key(|n| (ranks.session(n), *n));
 
     let child_count = |k: &Key| agents.iter().filter(|a| a.parent.as_ref() == Some(k)).count();
     let by_key: HashMap<&Key, &Agent> = agents.iter().map(|a| (&a.key, a)).collect();
 
     let locals: Vec<Local> = names
         .iter()
-        .map(|n| session_local(n, &by_session[n], &child_count, &by_key))
+        .map(|n| session_local(n, &by_session[n], &child_count, &by_key, ranks))
         .collect();
 
     // Pack the session boxes into rows.
@@ -177,10 +200,11 @@ fn session_local(
     agents: &[&Agent],
     child_count: &dyn Fn(&Key) -> usize,
     by_key: &HashMap<&Key, &Agent>,
+    ranks: &Ranks,
 ) -> Local {
-    // Order by window id, so the result does not depend on list order.
+    // First-seen rank, then window id, so the result does not depend on the list order.
     let mut agents: Vec<&Agent> = agents.to_vec();
-    agents.sort_by(|a, b| a.key.window.cmp(&b.key.window));
+    agents.sort_by(|a, b| (ranks.agent(&a.key), &a.key.window).cmp(&(ranks.agent(&b.key), &b.key.window)));
     let in_session: HashMap<&Key, &Agent> = agents.iter().map(|a| (&a.key, *a)).collect();
 
     let mut seen: HashSet<&Key> = HashSet::new();
@@ -463,6 +487,69 @@ mod tests {
         for e in &l.edges {
             assert_eq!(l.nodes[e.from].key.session, l.nodes[e.to].key.session);
         }
+    }
+
+    #[test]
+    fn a_new_agent_never_moves_the_cards_already_on_screen() {
+        let agents = parse(FIXTURE).unwrap();
+        // The app has seen every agent so far, in the fixture's window-id order.
+        let mut ranks = Ranks::default();
+        let mut sorted: Vec<_> = agents.iter().map(|a| a.key.clone()).collect();
+        sorted.sort();
+        for (i, k) in sorted.iter().enumerate() {
+            ranks.agents.insert(k.clone(), i);
+        }
+        for (i, s) in ["alpha", "beta", "delta", "epsilon", "gamma", "zeta"].iter().enumerate() {
+            ranks.sessions.insert(s.to_string(), i);
+        }
+        let before = layout_ranked(&agents, 118, &ranks);
+
+        // A new agent whose window id sorts FIRST (it would shift everything under slice 1's order).
+        let mut more = agents.clone();
+        let mut fresh = agents[1].clone();
+        fresh.key = Key { session: "alpha".into(), window: "00000000-0000-4000-8000-000000000000".into() };
+        fresh.name = "Brand new".into();
+        fresh.parent = Some(agents[0].key.clone());
+        fresh.subagents.clear();
+        more.push(fresh.clone());
+        ranks.agents.insert(fresh.key.clone(), 1000);
+        let after = layout_ranked(&more, 118, &ranks);
+
+        // Position inside the card's own session box. A session that grows pushes the boxes below
+        // it down, but no card moves within its own box unless it sits below the new card.
+        let local = |l: &Layout, n: &Node| {
+            let b = l.sessions.iter().find(|s| s.name == n.key.session).unwrap().rect;
+            (n.rect.x - b.x, n.rect.y - b.y)
+        };
+        let new_y = {
+            let n = after.nodes.iter().find(|n| n.title == "Brand new").unwrap();
+            local(&after, n).1
+        };
+        for n in &before.nodes {
+            let moved = after.nodes.iter().find(|m| m.id() == n.id()).unwrap();
+            let (was, now) = (local(&before, n), local(&after, moved));
+            if n.key.session != "alpha" || was.1 < new_y {
+                assert_eq!(was, now, "{} moved inside its session", n.title);
+            }
+        }
+        // The order of the cards that were already there is unchanged.
+        let order = |l: &Layout| {
+            let mut v: Vec<_> = l
+                .nodes
+                .iter()
+                .filter(|n| n.title != "Brand new")
+                .map(|n| (n.key.session.clone(), local(l, n).1, local(l, n).0, n.title.clone()))
+                .collect();
+            v.sort();
+            v.into_iter().map(|t| t.3).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&before), order(&after));
+    }
+
+    #[test]
+    fn without_ranks_the_order_is_slice_ones_window_id_order() {
+        let agents = parse(FIXTURE).unwrap();
+        assert_eq!(dump(&layout(&agents, 118)), dump(&layout_ranked(&agents, 118, &Ranks::default())));
     }
 
     #[test]
