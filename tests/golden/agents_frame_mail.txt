@@ -81,4 +81,4 @@
    8s ago   msg   Scratch analysis → Orchestrator                                                 ? claimed  ● on map
    9s ago   msg   Login redirect fix → Orchestrator                                               ✓ proven   ● on map
   10s ago   msg   Orchestrator → Login redirect fix                                               ✓ proven   ● on map
-  ↑↓←→  move   Tab  next   n  needs you   ↵  jump   i  lines   f  feed   PgUp PgDn  scroll   r  refresh   q  quit
+  ↑↓←→  move  Tab  next  n  needs you  ↵  jump  i  lines  f  feed  s  sidebar  PgUp/Dn  scroll  r  refresh  q  quit

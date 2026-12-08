@@ -73,4 +73,4 @@
  SELECTED
    nothing selected  ·  arrows or click to pick a card
 
-  ↑↓←→  move   Tab  next   n  needs you   ↵  jump   i  lines   f  feed   PgUp PgDn  scroll   r  refresh   q  quit
+  ↑↓←→  move  Tab  next  n  needs you  ↵  jump  i  lines  f  feed  s  sidebar  PgUp/Dn  scroll  r  refresh  q  quit

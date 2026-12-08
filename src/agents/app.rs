@@ -4,7 +4,7 @@
 use super::interactions::{Interaction, MailKind};
 use super::layout::{layout_ranked, Kind, Layout, Node, Ranks};
 use super::model::{Agent, Key, State};
-use super::render::{self, button_at, Detail, FeedRow, Wire, FEED_ENTRIES, FEED_MIN_HEIGHT, FEED_ROWS};
+use super::render::{self, button_at, Detail, FeedRow, SideRow, Sidebar, Wire, FEED_ENTRIES, FEED_MIN_HEIGHT, FEED_ROWS};
 use super::route::{route, Grid, Path};
 use super::stream::Link;
 use std::collections::hash_map::DefaultHasher;
@@ -102,6 +102,8 @@ pub struct App {
     pub show_lines: bool,
     /// `f`: show the feed (it also hides itself on a short terminal).
     pub show_feed: bool,
+    /// `s`: show the attention sidebar (it also hides itself on a narrow terminal).
+    pub show_sidebar: bool,
     routes: Routes,
 }
 
@@ -123,8 +125,9 @@ impl App {
             seen: HashSet::new(),
             now_ns: 0,
             show_lines: true,
-            // Off here so a bare `App` is the plain map. The live loop turns it on.
+            // Off here so a bare `App` is the plain map. The live loop turns them on.
             show_feed: false,
+            show_sidebar: false,
             routes: Routes::default(),
         }
     }
@@ -264,8 +267,55 @@ impl App {
             .collect()
     }
 
+    /// Whether the sidebar is on screen at this terminal width.
+    pub fn sidebar_visible(&self, width: u16) -> bool {
+        self.show_sidebar && width >= render::SIDEBAR_MIN_WIDTH
+    }
+
+    /// The map's first column and width on a screen `width` columns wide.
+    pub fn map_cols(&self, width: u16) -> (u16, u16) {
+        render::map_cols(width, self.sidebar_visible(width))
+    }
+
+    /// The map laid out for a screen `width` columns wide: beside the sidebar when it shows.
     pub fn layout(&self, width: u16) -> Layout {
-        layout_ranked(&self.agents, width, &self.ranks)
+        layout_ranked(&self.agents, self.map_cols(width).1, &self.ranks)
+    }
+
+    /// The sidebar for a screen `height` rows tall: every agent grouped by urgency (needs you,
+    /// working, idle, done, then anything else), in map order within a group. When the rows do
+    /// not fit, the window slides so the selected agent stays in it.
+    pub fn sidebar(&self, l: &Layout, height: u16) -> Sidebar {
+        let urgency = |s: &State| match s {
+            State::NeedsInput => 0,
+            State::Working => 1,
+            State::Idle => 2,
+            State::Done => 3,
+            State::Other(_) => 4,
+        };
+        let mut agents: Vec<usize> = (0..l.nodes.len()).filter(|&i| l.nodes[i].kind == Kind::Agent).collect();
+        agents.sort_by_key(|&i| urgency(&l.nodes[i].state));
+        let mut rows = Vec::new();
+        for group in agents.chunk_by(|&a, &b| urgency(&l.nodes[a].state) == urgency(&l.nodes[b].state)) {
+            if !rows.is_empty() {
+                rows.push(SideRow::Gap);
+            }
+            rows.push(SideRow::Head(l.nodes[group[0]].state.clone(), group.len()));
+            rows.extend(group.iter().map(|&i| SideRow::Agent(i)));
+        }
+        // The heading takes the first row and the scroll note the last.
+        let room = self.page(height).saturating_sub(2) as usize;
+        if rows.len() > room {
+            let sel = self.index(l).and_then(|s| rows.iter().position(|r| *r == SideRow::Agent(s)));
+            let skip = sel.map_or(0, |at| (at + 1).saturating_sub(room));
+            rows = rows.into_iter().skip(skip).take(room).collect();
+        }
+        let (top, bottom) = (self.scroll, self.scroll + self.page(height));
+        Sidebar {
+            rows,
+            above: l.sessions.iter().filter(|s| s.rect.y + s.rect.h <= top).count(),
+            below: l.sessions.iter().filter(|s| s.rect.y >= bottom).count(),
+        }
     }
 
     pub fn say(&mut self, text: impl Into<String>, lasts: Option<Duration>) {
@@ -405,9 +455,24 @@ impl App {
     }
 
     /// Where on the map a screen cell falls, as layout coordinates. `None` outside the map.
-    fn to_layout(&self, col: u16, row: u16, height: u16) -> Option<(u16, u16)> {
+    fn to_layout(&self, col: u16, row: u16, size: (u16, u16)) -> Option<(u16, u16)> {
+        let (mx, mw) = self.map_cols(size.0);
+        let x = col.checked_sub(mx).filter(|&x| x < mw)?;
         let ry = row.checked_sub(1)?;
-        (ry < self.page(height)).then_some((col, ry + self.scroll))
+        (ry < self.page(size.1)).then_some((x, ry + self.scroll))
+    }
+
+    /// The node a click on the sidebar lands on, if any.
+    fn sidebar_hit(&self, l: &Layout, col: u16, row: u16, size: (u16, u16)) -> Option<usize> {
+        if !self.sidebar_visible(size.0) || col >= render::SIDE_W {
+            return None;
+        }
+        // Row 1 is the sidebar's heading; its rows start under it.
+        let at = row.checked_sub(2)? as usize;
+        match self.sidebar(l, size.1).rows.get(at)? {
+            SideRow::Agent(i) => Some(*i),
+            _ => None,
+        }
     }
 
     /// A left click at a screen cell. First click selects; a click on the selected node, or
@@ -424,11 +489,12 @@ impl App {
                 return self.click_feed(l, (row - top - 1) as usize, h);
             }
         }
-        let hit = self
-            .to_layout(col, row, h)
-            .and_then(|(x, y)| l.nodes.iter().position(|n| n.rect.contains(x, y)));
+        // A sidebar row and its card are the same node: one click selects, a second jumps.
+        let hit = self.sidebar_hit(l, col, row, size).or_else(|| {
+            self.to_layout(col, row, size).and_then(|(x, y)| l.nodes.iter().position(|n| n.rect.contains(x, y)))
+        });
         if self.debug_clicks {
-            let at = self.to_layout(col, row, h);
+            let at = self.to_layout(col, row, size);
             let what = hit.map_or("nothing".to_string(), |i| l.nodes[i].title.clone());
             self.say(format!("click col {col} row {row} → layout {at:?} → {what}"), None);
         }
@@ -565,6 +631,105 @@ mod tests {
 
     fn at(l: &Layout, title: &str) -> usize {
         l.nodes.iter().position(|n| n.title == title).unwrap_or_else(|| panic!("no node {title}"))
+    }
+
+    fn side_app(width: u16) -> (App, Layout) {
+        let mut a = App::new(parse(FIXTURE).unwrap(), false, Some("alpha".into()));
+        a.show_sidebar = true;
+        let l = a.layout(width);
+        (a, l)
+    }
+
+    fn side_agents(sb: &Sidebar) -> Vec<usize> {
+        sb.rows.iter().filter_map(|r| if let SideRow::Agent(i) = r { Some(*i) } else { None }).collect()
+    }
+
+    #[test]
+    fn the_sidebar_groups_every_agent_by_urgency_in_map_order() {
+        let (a, l) = side_app(118);
+        let sb = a.sidebar(&l, 200);
+        let heads: Vec<(&str, usize)> =
+            sb.rows.iter().filter_map(|r| if let SideRow::Head(s, n) = r { Some((render::group_label(s), *n)) } else { None }).collect();
+        assert_eq!(heads.iter().map(|h| h.0).collect::<Vec<_>>(), ["NEEDS YOU", "WORKING", "IDLE", "DONE"]);
+        let agents = side_agents(&sb);
+        assert_eq!(agents.len(), 17, "every agent, no subagents");
+        assert_eq!(heads.iter().map(|h| h.1).sum::<usize>(), 17);
+        assert!(agents.iter().all(|&i| l.nodes[i].kind == Kind::Agent));
+        for s in [State::NeedsInput, State::Working, State::Idle, State::Done] {
+            let group: Vec<usize> = agents.iter().copied().filter(|&i| l.nodes[i].state == s).collect();
+            assert!(group.windows(2).all(|w| w[0] < w[1]), "{s:?} keeps map order");
+        }
+    }
+
+    #[test]
+    fn a_sidebar_row_and_its_card_select_the_same_node() {
+        let (mut a, l) = side_app(118);
+        let size = (118, 80);
+        let lint = at(&l, "Lint cleanup");
+        let row = a.sidebar(&l, size.1).rows.iter().position(|r| *r == SideRow::Agent(lint)).unwrap() as u16 + 2;
+        assert_eq!(a.click(&l, 5, row, size), Action::None);
+        assert_eq!(a.index(&l), Some(lint));
+        assert!(matches!(a.click(&l, 5, row, size), Action::Jump(_)), "a second click jumps, as on a card");
+
+        a.sel = None;
+        let r = l.nodes[lint].rect;
+        let (mx, _) = a.map_cols(size.0);
+        assert_eq!(a.click(&l, mx + r.x + 1, r.y - a.scroll + 2, size), Action::None);
+        assert_eq!(a.index(&l), Some(lint));
+    }
+
+    #[test]
+    fn with_the_sidebar_the_map_starts_after_it_and_ends_before_the_scrollbar() {
+        let (a, _) = side_app(118);
+        let size = (118, 80);
+        assert_eq!(a.to_layout(render::MAP_X + 3, 5, size), Some((3, 4)));
+        assert_eq!(a.to_layout(3, 5, size), None, "that column is the sidebar");
+        assert_eq!(a.to_layout(117, 5, size), None, "the last column is the scrollbar");
+    }
+
+    #[test]
+    fn the_sidebar_hides_under_100_columns_and_the_map_gets_the_width_back() {
+        let (a, _) = side_app(99);
+        assert!(!a.sidebar_visible(99));
+        assert_eq!(a.map_cols(99), (0, 99));
+        assert!(a.sidebar_visible(100));
+        assert_eq!(a.map_cols(100), (render::MAP_X, 100 - render::MAP_X - 1));
+        assert!(a.layout(118).width <= 118 - render::MAP_X - 1);
+    }
+
+    #[test]
+    fn a_short_sidebar_slides_to_keep_the_selection_in_it() {
+        let (mut a, l) = side_app(118);
+        let last = *side_agents(&a.sidebar(&l, 200)).last().unwrap();
+        a.select(&l, last);
+        let height = render::CHROME + 8; // 8 map rows: a heading, 6 rows, the scroll note
+        let sb = a.sidebar(&l, height);
+        assert_eq!(sb.rows.len(), 6);
+        assert!(sb.rows.contains(&SideRow::Agent(last)));
+    }
+
+    #[test]
+    fn the_sidebar_counts_sessions_scrolled_out_of_sight() {
+        let (mut a, l) = side_app(118);
+        let height = render::CHROME + 20;
+        let sb = a.sidebar(&l, height);
+        assert_eq!(sb.above, 0);
+        assert_eq!(sb.below, l.sessions.iter().filter(|s| s.rect.y >= 20).count());
+        assert!(sb.below > 0, "the fixture is taller than 20 rows beside the sidebar");
+        a.scroll = a.max_scroll(&l, height);
+        let sb = a.sidebar(&l, height);
+        assert_eq!(sb.below, 0);
+    }
+
+    #[test]
+    fn a_key_that_selects_an_off_screen_card_can_be_followed_into_view() {
+        let (mut a, l) = side_app(118);
+        let height = render::CHROME + 20;
+        a.next_needs(&l);
+        a.next_needs(&l);
+        let r = l.nodes[a.index(&l).unwrap()].rect;
+        a.follow(&l, height);
+        assert!(r.y >= a.scroll && r.y + r.h <= a.scroll + 20, "card {r:?} on screen at scroll {}", a.scroll);
     }
 
     fn title(a: &App, l: &Layout) -> String {

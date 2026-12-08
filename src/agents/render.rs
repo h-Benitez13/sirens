@@ -119,10 +119,48 @@ pub const KEYS: &[(&str, &str)] = &[
     ("↵", "jump"),
     ("i", "lines"),
     ("f", "feed"),
-    ("PgUp PgDn", "scroll"),
+    ("s", "sidebar"),
+    ("PgUp/Dn", "scroll"),
     ("r", "refresh"),
     ("q", "quit"),
 ];
+
+/// Width of the attention sidebar.
+pub const SIDE_W: u16 = 30;
+/// Where the map starts when the sidebar is on: the sidebar plus a one-column gap.
+pub const MAP_X: u16 = SIDE_W + 1;
+/// Below this many columns the sidebar hides itself so the map keeps room.
+pub const SIDEBAR_MIN_WIDTH: u16 = 100;
+
+/// One row of the attention sidebar.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SideRow {
+    /// A group heading: the state its agents are in, and how many there are.
+    Head(State, usize),
+    /// An agent, by index into `Layout::nodes`.
+    Agent(usize),
+    Gap,
+}
+
+/// The sidebar as it fits on screen now: the rows that fit, and the sessions the map has
+/// scrolled out of sight.
+#[derive(Debug, Clone, Default)]
+pub struct Sidebar {
+    pub rows: Vec<SideRow>,
+    pub above: usize,
+    pub below: usize,
+}
+
+/// A sidebar group's heading.
+pub fn group_label(s: &State) -> &'static str {
+    match s {
+        State::NeedsInput => "NEEDS YOU",
+        State::Working => "WORKING",
+        State::Idle => "IDLE",
+        State::Done => "DONE",
+        State::Other(_) => "OTHER",
+    }
+}
 
 /// What the detail panel shows for the selected node.
 #[derive(Debug, Clone)]
@@ -164,13 +202,33 @@ pub struct View<'a> {
     pub cross: &'a [Rc<Path>],
     /// The spinner's frame. `None` draws working agents with a still `●`.
     pub spin: Option<usize>,
+    /// The attention sidebar. `None` gives the map the whole width.
+    pub sidebar: Option<&'a Sidebar>,
 }
 
 impl<'a> View<'a> {
     /// A still frame: nothing selected, nothing flashing, a saved snapshot.
     pub fn plain(hint: &'a str) -> View<'a> {
-        View { scroll: 0, sel: None, detail: None, flash: &[], link: Link::Static, hint, feed: None, wires: &[], cross: &[], spin: None }
+        View {
+            scroll: 0,
+            sel: None,
+            detail: None,
+            flash: &[],
+            link: Link::Static,
+            hint,
+            feed: None,
+            wires: &[],
+            cross: &[],
+            spin: None,
+            sidebar: None,
+        }
     }
+}
+
+/// Where the map sits on screen: its first column and its width. With the sidebar the map
+/// starts after it and gives its last column to the scrollbar.
+pub fn map_cols(width: u16, sidebar: bool) -> (u16, u16) {
+    if sidebar { (MAP_X, width.saturating_sub(MAP_X + 1)) } else { (0, width) }
 }
 
 /// Where the jump button sits on screen (column, row, width) for a given screen size.
@@ -191,7 +249,12 @@ pub fn draw(buf: &mut Buffer, area: Rect, l: &Layout, view: &View) {
     if area.height <= chrome || area.width < 10 {
         return;
     }
-    let map = Rect { x: area.x, y: area.y + 1, width: area.width, height: area.height - chrome };
+    let (mx, mw) = map_cols(area.width, view.sidebar.is_some());
+    let map = Rect { x: area.x + mx, y: area.y + 1, width: mw, height: area.height - chrome };
+    if let Some(sb) = view.sidebar {
+        sidebar(buf, area, map.height, l, sb, view);
+        scrollbar(buf, Rect { x: area.x + area.width - 1, width: 1, ..map }, view.scroll, l.height);
+    }
     let mut c = Canvas { buf, map, scroll: view.scroll };
 
     for s in &l.sessions {
@@ -211,6 +274,80 @@ pub fn draw(buf: &mut Buffer, area: Rect, l: &Layout, view: &View) {
         feed(c.buf, area, rows);
     }
     hint_bar(c.buf, area, view.hint);
+}
+
+/// The attention sidebar on the left of the map: a heading row, the groups, and a last row
+/// that says which sessions the map has scrolled out of sight.
+fn sidebar(buf: &mut Buffer, area: Rect, height: u16, l: &Layout, sb: &Sidebar, view: &View) {
+    let row = |y: u16| Rect { x: area.x, y: area.y + 1 + y, width: SIDE_W, height: 1 };
+    for y in 0..height {
+        fill_row(buf, row(y), PANEL);
+    }
+    put(buf, row(0), 1, "ATTENTION", FAINT, true, None);
+    let x = put(buf, row(0), SIDE_W - 8, " s ", TEXT, true, Some(CAP)) + 1;
+    put(buf, row(0), x, "hide", FAINT, false, None);
+    if sb.rows.is_empty() {
+        put(buf, row(2), 2, "no agents", FAINT, false, None);
+    }
+    // The heading takes the first row and the scroll note the last.
+    for (i, r) in sb.rows.iter().take(height.saturating_sub(2) as usize).enumerate() {
+        let y = row(1 + i as u16);
+        match r {
+            SideRow::Head(s, count) => {
+                let label = group_label(s);
+                let c = if *s == State::NeedsInput { NEEDS } else { mix(state_color(s), BG, 0.8) };
+                let x = put(buf, y, 1, label, c, true, None);
+                put(buf, y, x + 1, &count.to_string(), FAINT, false, None);
+            }
+            SideRow::Agent(node) => {
+                let node = *node;
+                let n = &l.nodes[node];
+                let color = state_color(&n.state);
+                let on = view.sel == Some(node);
+                if on {
+                    fill_row(buf, y, mix(color, BG, 0.2));
+                    put(buf, y, 0, "▌", TEXT, false, None);
+                }
+                let g = match view.spin {
+                    // The same frame as its card, so the two spin together.
+                    Some(t) if n.state == State::Working => SPIN[(t + node) % SPIN.len()],
+                    _ => glyph(&n.state),
+                };
+                put(buf, y, 2, &g.to_string(), color, true, None);
+                let loud = on || matches!(n.state, State::NeedsInput | State::Working);
+                put(buf, y, 4, &clip(&n.title, 17), if loud { TEXT } else { DIM }, on, None);
+                put(buf, y, 22, &clip(&n.key.session, 7), FAINT, false, None);
+            }
+            SideRow::Gap => {}
+        }
+    }
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let note = if sb.below > 0 {
+        format!("▾ {} session{} below · PgDn", sb.below, plural(sb.below))
+    } else if sb.above > 0 {
+        format!("▴ {} session{} above · PgUp", sb.above, plural(sb.above))
+    } else {
+        String::new()
+    };
+    put(buf, row(height.saturating_sub(1)), 1, &clip(&note, SIDE_W as usize - 2), FAINT, false, None);
+}
+
+/// A scrollbar in `col` when the map is taller than its window: a faint track and a thumb sized
+/// and placed by how much of the map shows.
+fn scrollbar(buf: &mut Buffer, col: Rect, scroll: u16, content: u16) {
+    let page = col.height;
+    if content <= page || page == 0 {
+        return;
+    }
+    let thumb = ((page as u32 * page as u32) / content as u32).max(1) as u16;
+    let room = page - thumb;
+    let max = content - page;
+    let start = ((scroll.min(max) as u32 * room as u32 + max as u32 / 2) / max as u32) as u16;
+    for y in 0..page {
+        let on = y >= start && y < start + thumb;
+        let r = Rect { y: col.y + y, height: 1, ..col };
+        put(buf, r, 0, if on { "┃" } else { "│" }, if on { DIM } else { mix(FAINT, BG, 0.5) }, false, None);
+    }
 }
 
 fn detail(buf: &mut Buffer, area: Rect, view: &View, chrome: u16) {
@@ -322,10 +459,12 @@ fn hint_bar(buf: &mut Buffer, area: Rect, hint: &str) {
         put(buf, bar, 1, &clip(hint, area.width as usize - 2), DIM, false, None);
         return;
     }
+    // One column between entries: the key-cap's fill already sets them apart, and every key
+    // fits in 118 columns.
     let mut x = 1;
     for (k, label) in KEYS {
         x = put(buf, bar, x, &format!(" {k} "), TEXT, true, Some(CAP)) + 1;
-        x = put(buf, bar, x, label, DIM, false, None) + 2;
+        x = put(buf, bar, x, label, DIM, false, None) + 1;
     }
 }
 
@@ -850,6 +989,32 @@ mod tests {
             return;
         }
         assert_eq!(got, std::fs::read_to_string(path).unwrap(), "frame changed; review the diff, then rerun with UPDATE_GOLDEN=1");
+    }
+
+    /// The sidebar beside a map scrolled to a needs-you card on a 40-row screen: the sidebar's
+    /// groups, the scroll note, the scrollbar and the map's offset all show.
+    #[test]
+    fn golden_sidebar_frame_at_118_by_40() {
+        use crate::agents::app::App;
+        let mut app = App::new(parse(FIXTURE).unwrap(), false, None);
+        app.show_sidebar = true;
+        let (w, h) = (118, 40);
+        let l = app.layout(w);
+        let lint = l.nodes.iter().position(|n| n.title == "Lint cleanup").unwrap();
+        app.sel = Some(l.nodes[lint].id());
+        app.follow(&l, h);
+        let sb = app.sidebar(&l, h);
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        let view = View { scroll: app.scroll, sel: app.index(&l), detail: app.detail(&l), sidebar: Some(&sb), ..View::plain("") };
+        draw(&mut buf, area, &l, &view);
+        let got = to_text(&buf);
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/agents_frame_sidebar.txt");
+        if std::env::var("UPDATE_GOLDEN").is_ok() {
+            std::fs::write(path, &got).unwrap();
+            return;
+        }
+        assert_eq!(got, std::fs::read_to_string(path).unwrap_or_default(), "frame changed; review the diff, then rerun with UPDATE_GOLDEN=1");
     }
 
     #[test]

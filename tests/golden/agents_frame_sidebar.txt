@@ -1,0 +1,40 @@
+ ◆ sirens  snapshot    ▲ 2 need you    ● 4 working   ○ 8 idle   ✓ 3 done                       17 agents · 6 sessions
+ ATTENTION             s  hide ╭─ alpha · 11 agents  ▲1 ──────────────────────────────────────────────────────────╮  ┃
+ NEEDS YOU 2                   │                                                                                  │  ┃
+▌ ▲ Lint cleanup      alpha    │ ┌ ● Orchestrator ──────┐                                                         │  ┃
+  ▲ Needs a decision  delta    │ │ working              │                                                         │  ┃
+                               │ │ ▸ 9 children         │                                                         │  ┃
+ WORKING 4                     │ │                      │                                                         │  ┃
+  ● Orchestrator      alpha    │ └──────────────────────┘                                                         │  ┃
+  ● Login redirect f… alpha    │   ┌─────────────┬─────────────────────────┐                                      │  ┃
+  ● Release notes     alpha    │   │             ▾                         ▾                                      │  ┃
+  ● Research          gamma    │   │ ┌ ● Login redirect fix ┐  ┌ ○ Billing page tests ┐                           │  ┃
+                               │   │ │ working              │  │ idle                 │                           │  ┃
+ IDLE 8                        │   │ └──────────────────────┘  └──────────────────────┘                           │  ┃
+  ○ Billing page tes… alpha    │   ├─────────────┐                                                                │  ┃
+  ○ Migration review  alpha    │   │             ▾                                                                │  ┃
+  ○ Docs sweep        alpha    │   │ ┌ ✓ Schema migration ──┐                                                     │  │
+  ○ Flaky spec hunt   alpha    │   │ │ done                 │                                                     │  │
+  ○ Scratch analysis  alpha    │   │ │ ▸ 1 children         │                                                     │  │
+  ○ Beta lead         beta     │   │ │                      │                                                     │  │
+  ○ Carryover from a… beta     │   │ └──────────────────────┘                                                     │  │
+  ○ Spare             zeta     │   │   ╶─────────────┐                                                            │  │
+                               │   │                 ▾                                                            │  │
+ DONE 3                        │   │     ┌ ○ Migration review ──┐                                                 │  │
+  ✓ Schema migration  alpha    │   │     │ idle                 │                                                 │  │
+  ✓ API client types  alpha    │   │     └──────────────────────┘                                                 │  │
+  ✓ Notes             epsilon  │   ├─────────────┬─────────────────────────┬─────────────────────────┐            │  │
+                               │   │             ▾                         ▾                         ▾            │  │
+                               │   │ ┌ ○ Docs sweep ────────┐  ╔ ▲ Lint cleanup ══════╗  ┌ ○ Flaky spec hunt ───┐ │  │
+                               │   │ │ idle                 │  ║ needs input          ║  │ idle                 │ │  │
+                               │   │ └──────────────────────┘  ╚══════════════════════╝  └──────────────────────┘ │  │
+                               │   └─────────────┬─────────────────────────┐                                      │  │
+                               │                 ▾                         ▾                                      │  │
+                               │     ┌ ✓ API client types ──┐  ┌ ● Release notes ─────┐                           │  │
+                               │     │ done                 │  │ working              │                           │  │
+                               │     └──────────────────────┘  └──────────────────────┘                           │  │
+ ▾ 5 sessions below · PgDn     │                                                                                  │  │
+ SELECTED
+   ▲ NEEDS INPUT   Lint cleanup                                                                    ↵  jump to pane
+   session alpha   pane 00000000   parent Orchestrator   children 0   subagents 0 running · 0 done
+  ↑↓←→  move  Tab  next  n  needs you  ↵  jump  i  lines  f  feed  s  sidebar  PgUp/Dn  scroll  r  refresh  q  quit

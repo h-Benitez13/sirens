@@ -113,6 +113,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
 
     let mut app = App::new(Vec::new(), debug_clicks, std::env::var("TUIOS_SESSION").ok().filter(|s| !s.is_empty()));
     app.show_feed = true;
+    app.show_sidebar = true;
     app.now_ns = unix_ns();
     let width = terminal.size()?.width;
     match source.load() {
@@ -144,6 +145,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
             // Wall-clock based, so it turns at the same pace however often events redraw.
             let spin = (app.now_ns / IDLE_REDRAW.as_nanos() as u64) as usize;
             let feed = app.feed_visible(size.height).then(|| app.feed());
+            let side = app.sidebar_visible(size.width).then(|| app.sidebar(&l, size.height));
             let (wires, cross) = app.wires(&l);
             terminal.draw(|f| {
                 let area = f.area();
@@ -158,6 +160,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
                     wires: &wires,
                     cross: &cross,
                     spin: Some(spin),
+                    sidebar: side.as_ref(),
                 };
                 render::draw(f.buffer_mut(), area, &l, &view);
             })?;
@@ -171,6 +174,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
         };
         let page = app.page(size.height);
         let mut action = Action::None;
+        let was = app.sel.clone();
         match msg {
             Msg::Link(link) => app.link = link,
             Msg::Agents(Ok(agents)) => app.set_agents(agents, size.width),
@@ -200,6 +204,10 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
                 KeyCode::Char('n') => app.next_needs(&l),
                 KeyCode::Char('i') => app.show_lines = !app.show_lines,
                 KeyCode::Char('f') => app.show_feed = !app.show_feed,
+                KeyCode::Char('s') if size.width < render::SIDEBAR_MIN_WIDTH => {
+                    app.say(format!("the sidebar needs {} columns", render::SIDEBAR_MIN_WIDTH), Some(Duration::from_secs(3)))
+                }
+                KeyCode::Char('s') => app.show_sidebar = !app.show_sidebar,
                 KeyCode::Enter => action = app.jump(&l),
                 KeyCode::PageDown => app.scroll = app.scroll.saturating_add(page),
                 KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(page),
@@ -215,6 +223,11 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
                 _ => redraw = false,
             },
             Msg::Input(_) => {} // resize and everything else just redraws
+        }
+        // Arrows, Tab and `n` can pick a card the map has scrolled away from: bring it into view.
+        // Clicks already do this, so for them it changes nothing.
+        if app.sel != was && app.sel.is_some() {
+            app.follow(&app.layout(size.width), size.height);
         }
 
         if let Action::Jump(key) = action {
