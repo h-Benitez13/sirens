@@ -77,7 +77,17 @@ sirens watch drawings/flow.json
 
 This opens the canvas in the terminal you started it in. `q` quits. `f` fits the graph. Drag empty space to pan.
 
-sirens does not create a pane. It does not know Herdr, tmux, or iTerm. If you want the board and the chat at the same time, run `watch` in a second terminal. The host does that. sirens just draws.
+sirens does not create a pane. `watch` does not know Herdr, tmux, or iTerm. If you want the board and the chat at the same time, run `watch` in a second terminal. The host does that. sirens just draws. The one exception is `sirens agents` below, which reads tuios.
+
+## The agent map (tuios)
+
+```bash
+sirens agents
+```
+
+A read-only map of every agent pane across your [tuios](https://github.com/Gaurav-Gosain/tuios) sessions: one node per agent, grouped by session, with spawn edges and running subagents under their parent. It reads `tuios list-agents --all-sessions --json` and nothing else. `r` refreshes, arrows scroll, `q` quits. It needs tuios on your PATH.
+
+`sirens agents --file list.json` reads a saved `list-agents` JSON file instead. `sirens agents --once` prints one text frame and exits, with `--width N` to pick the width.
 
 A repo is not required. A JSON file is the whole drawing. `--file` and `--line` are how a node points at code. Missing anchors do not block the canvas. They mean the drawing is not tied to a checkout yet.
 

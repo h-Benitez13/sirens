@@ -1,10 +1,10 @@
 //! The rataflow board. `render` stays a text frame. This is the canvas.
 
+use crate::term::MouseCapture;
 use crate::{Drawing, Style};
 use anyhow::{bail, Context, Result};
 use crossterm::event::{self, Event, KeyCode};
 use rataflow::{Background, Controls, Edge, Flow, MiniMap, Node, StepEdge, Sugiyama, TextContent};
-use std::io::{stdout, Write};
 use std::time::Duration;
 
 pub fn open(drawing: &Drawing) -> Result<()> {
@@ -85,21 +85,5 @@ fn edge_label(edge: &crate::Edge) -> String {
     match edge.style {
         Style::Call => edge.label.clone(),
         Style::Return => format!("return {}", edge.label),
-    }
-}
-
-struct MouseCapture;
-
-impl MouseCapture {
-    fn new() -> Result<Self> {
-        crossterm::execute!(stdout(), event::EnableMouseCapture)?;
-        Ok(Self)
-    }
-}
-
-impl Drop for MouseCapture {
-    fn drop(&mut self) {
-        let _ = crossterm::execute!(stdout(), event::DisableMouseCapture);
-        let _ = stdout().flush();
     }
 }

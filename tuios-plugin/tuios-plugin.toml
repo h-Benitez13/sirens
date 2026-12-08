@@ -1,0 +1,20 @@
+api = 1
+id = "local.sirens-agents"
+name = "Sirens agent map"
+version = "0.1.0"
+description = "A read-only map of every tuios agent pane. Click a node, or press Enter, to jump to its pane."
+
+# read: `tuios list-agents --all-sessions`. admin: `tuios focus-window` and `tuios switch-session`
+# need it, and it is the only way to jump. admin is approved by the person, outside tuios:
+#   tuios plugins approve local.sirens-agents --grant admin
+[permissions]
+grants = ["read", "admin"]
+
+# tab: its own workspace, so the map never covers a working pane.
+[[process]]
+id = "map"
+run = "pane"
+title = "Agent map"
+description = "Every agent in every session, grouped by session"
+placement = "tab"
+command = ["sh", "run.sh"]
