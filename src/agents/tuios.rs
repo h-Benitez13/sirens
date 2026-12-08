@@ -4,12 +4,22 @@
 //! quietly add a verb that writes. `subscribe` only reads: it opens the daemon's event stream.
 //! `read-agent-messages` is read-only only while it is called without a window: with `-w` it
 //! marks that pane's mail as read, so `ring_args` never builds that flag.
+//! `peek-prompt` and `agent-log` only read a pane (its blocked prompt, its activity). Answering
+//! a prompt (`respond`) is never allowed: a plugin cannot hold that grant, and the map only reads.
 
 use anyhow::{bail, Context, Result};
 use std::process::{Child, Command, Stdio};
 
-const ALLOWED: [&str; 6] =
-    ["list-agents", "list-windows", "focus-window", "switch-session", "subscribe", "read-agent-messages"];
+const ALLOWED: [&str; 8] = [
+    "list-agents",
+    "list-windows",
+    "focus-window",
+    "switch-session",
+    "subscribe",
+    "read-agent-messages",
+    "peek-prompt",
+    "agent-log",
+];
 
 /// A handle on the `tuios` CLI. `SIRENS_TUIOS` names another binary, which is how the tests
 /// run the whole path against a fake.
@@ -62,6 +72,16 @@ impl Tuios {
         self.exec_out(&args)
     }
 
+    /// The prompt a pane is blocked on, as `peek-prompt` prints it. Changes nothing.
+    pub fn peek_prompt(&self, session: &str, window: &str) -> Result<String> {
+        self.exec_out(&peek_args(session, window))
+    }
+
+    /// A summary of what a pane's agent has been doing, as `agent-log --recap` prints it.
+    pub fn recap(&self, session: &str, window: &str) -> Result<String> {
+        self.exec_out(&recap_args(session, window))
+    }
+
     fn exec_out(&self, args: &[String]) -> Result<String> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         self.run(&refs)
@@ -98,24 +118,50 @@ fn ring_args(session: &str, limit: usize) -> Vec<String> {
     vec!["read-agent-messages".into(), "-s".into(), session.into(), "--json".into(), "--limit".into(), limit.to_string()]
 }
 
+fn peek_args(session: &str, window: &str) -> Vec<String> {
+    vec!["peek-prompt".into(), "-s".into(), session.into(), "-w".into(), window.into(), "--json".into()]
+}
+
+fn recap_args(session: &str, window: &str) -> Vec<String> {
+    vec!["agent-log".into(), "--recap".into(), "-s".into(), session.into(), "-w".into(), window.into(), "--json".into()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn peek_and_recap_name_the_pane_and_ask_for_json() {
+        for args in [peek_args("alpha", "w1"), recap_args("alpha", "w1")] {
+            assert!(args.windows(2).any(|w| w == ["-s", "alpha"]) && args.windows(2).any(|w| w == ["-w", "w1"]), "{args:?}");
+            assert!(args.contains(&"--json".to_string()));
+        }
+        assert!(recap_args("a", "b").contains(&"--recap".to_string()));
+    }
+
+    #[test]
     fn verbs_that_write_are_refused() {
         let t = Tuios::with_bin("/nonexistent");
-        for verb in ["send-keys", "new-window", "kill-window", "agent-message", "delegate", "close-window"] {
+        for verb in ["send-keys", "new-window", "kill-window", "agent-message", "delegate", "close-window", "respond", "queue"] {
             let err = t.run(&[verb]).unwrap_err().to_string();
             assert!(err.contains("not allowed"), "{verb}: {err}");
         }
     }
 
     #[test]
-    fn the_allowlist_is_exactly_the_six_read_and_jump_verbs() {
+    fn the_allowlist_is_exactly_the_eight_read_and_jump_verbs() {
         assert_eq!(
             ALLOWED,
-            ["list-agents", "list-windows", "focus-window", "switch-session", "subscribe", "read-agent-messages"]
+            [
+                "list-agents",
+                "list-windows",
+                "focus-window",
+                "switch-session",
+                "subscribe",
+                "read-agent-messages",
+                "peek-prompt",
+                "agent-log"
+            ]
         );
     }
 

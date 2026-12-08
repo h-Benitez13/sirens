@@ -6,6 +6,7 @@
 //! Fills (card tints, the filled chrome rows) are mixed toward `BG`, the palette's own
 //! background. On a terminal with another dark background they still read as faint tints.
 
+use super::inspect::Peek;
 use super::interactions::MailKind;
 use super::layout::{Kind, Layout, Node, Rect as LRect, SessionBox};
 use super::model::State;
@@ -14,6 +15,7 @@ use super::stream::Link;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 const TEXT: Color = Color::Rgb(192, 202, 245);
@@ -149,6 +151,83 @@ pub struct Sidebar {
     pub rows: Vec<SideRow>,
     pub above: usize,
     pub below: usize,
+    /// How long each needs-you agent has waited, by node index ("4m").
+    pub waits: HashMap<usize, String>,
+}
+
+/// The Peek body's jump, on its last row against the right edge. Its width in columns is
+/// `PEEK_JUMP_W` (checked by a test), which is where a click on it lands.
+pub const PEEK_JUMP: &str = " ↵ jump to answer it in the pane ";
+pub const PEEK_JUMP_W: u16 = 33;
+
+/// The bottom panel's tabs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Tab {
+    Feed,
+    Peek,
+    Recap,
+}
+
+/// Each tab with its key and its label in the strip.
+pub const TABS: [(Tab, &str, &str); 3] = [(Tab::Feed, "f", "FEED"), (Tab::Peek, "p", "PEEK"), (Tab::Recap, "l", "RECAP")];
+
+/// Where each tab sits in the strip: (tab, first column, one past its last column).
+pub fn tab_spans() -> Vec<(Tab, u16, u16)> {
+    let mut x = 1;
+    TABS.iter()
+        .map(|(t, k, name)| {
+            let w = (k.chars().count() + name.chars().count() + 3) as u16;
+            let span = (*t, x, x + w);
+            x += w + 1;
+            span
+        })
+        .collect()
+}
+
+/// The tab under a column of the strip's row.
+pub fn tab_at(col: u16) -> Option<Tab> {
+    tab_spans().into_iter().find(|&(_, a, b)| col >= a && col < b).map(|(t, _, _)| t)
+}
+
+/// What the bottom panel shows: which tab, about which card, and the tab's body.
+#[derive(Debug, Clone)]
+pub struct Panel {
+    pub tab: Tab,
+    pub title: String,
+    pub state: State,
+    /// How long it has waited on you, when it needs you ("4m 12s").
+    pub wait: Option<String>,
+    pub body: Body,
+}
+
+#[derive(Debug, Clone)]
+pub enum Body {
+    Feed,
+    /// No card selected.
+    Nothing,
+    /// The map reads a saved file: there is no daemon to ask.
+    NoDaemon,
+    Loading,
+    Failed(String),
+    /// Peek on a card that is not waiting on you.
+    NotWaiting,
+    /// Peek and Recap are per pane; a subagent runs inside its parent's.
+    Subagent { parent: String },
+    Peek(Peek),
+    Recap(RecapView),
+}
+
+/// A recap ready to draw: ages worked out, paths shortened.
+#[derive(Debug, Clone)]
+pub struct RecapView {
+    pub turns: u64,
+    pub commands: u64,
+    pub files: String,
+    pub folder: String,
+    pub last_said: Option<String>,
+    /// Command, passed, age.
+    pub test: Option<(String, bool, String)>,
+    pub empty: bool,
 }
 
 /// A sidebar group's heading.
@@ -204,6 +283,8 @@ pub struct View<'a> {
     pub spin: Option<usize>,
     /// The attention sidebar. `None` gives the map the whole width.
     pub sidebar: Option<&'a Sidebar>,
+    /// The bottom panel's tab and body. `None` with a feed shows the feed tab.
+    pub panel: Option<&'a Panel>,
 }
 
 impl<'a> View<'a> {
@@ -221,6 +302,7 @@ impl<'a> View<'a> {
             cross: &[],
             spin: None,
             sidebar: None,
+            panel: None,
         }
     }
 }
@@ -271,7 +353,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, l: &Layout, view: &View) {
     top_bar(c.buf, area, l, view.link);
     detail(c.buf, area, view, chrome);
     if let Some(rows) = view.feed {
-        feed(c.buf, area, rows);
+        panel(c.buf, area, rows, view.panel);
     }
     hint_bar(c.buf, area, view.hint);
 }
@@ -315,8 +397,18 @@ fn sidebar(buf: &mut Buffer, area: Rect, height: u16, l: &Layout, sb: &Sidebar, 
                 };
                 put(buf, y, 2, &g.to_string(), color, true, None);
                 let loud = on || matches!(n.state, State::NeedsInput | State::Working);
-                put(buf, y, 4, &clip(&n.title, 17), if loud { TEXT } else { DIM }, on, None);
-                put(buf, y, 22, &clip(&n.key.session, 7), FAINT, false, None);
+                let wait = sb.waits.get(&node);
+                // A wait takes the right edge; the title and session give it room.
+                put(buf, y, 4, &clip(&n.title, if wait.is_some() { 15 } else { 17 }), if loud { TEXT } else { DIM }, on, None);
+                match wait {
+                    Some(w) => {
+                        put(buf, y, 20, &clip(&n.key.session, 5), FAINT, false, None);
+                        put(buf, y, SIDE_W - 1 - w.chars().count().min(4) as u16, &clip(w, 4), NEEDS, false, None);
+                    }
+                    None => {
+                        put(buf, y, 22, &clip(&n.key.session, 7), FAINT, false, None);
+                    }
+                }
             }
             SideRow::Gap => {}
         }
@@ -375,18 +467,145 @@ fn detail(buf: &mut Buffer, area: Rect, view: &View, chrome: u16) {
     }
 }
 
-/// The interaction feed: a header, then up to seven entries, newest first.
-fn feed(buf: &mut Buffer, area: Rect, rows: &[FeedRow]) {
+/// The bottom panel: a strip of tabs with what the tab is about, then seven rows of the feed,
+/// a peek or a recap.
+fn panel(buf: &mut Buffer, area: Rect, rows: &[FeedRow], panel: Option<&Panel>) {
     let top = area.y + feed_top(area.height);
     let row = |y| Rect { y: top + y, height: 1, ..area };
-    let w = area.width;
-    let head = "RECENT INTERACTION";
-    let x = put(buf, row(0), 1, head, HI, true, None) + 2;
-    let note = "metadata only · message bodies are never read · delegate, fan and send-keys leave no trace";
-    let end = put(buf, row(0), x, &clip(note, w.saturating_sub(x + 4) as usize), FAINT, false, None) + 2;
-    if end + 1 < w {
-        put(buf, row(0), end, &"─".repeat((w - 1 - end) as usize), mix(FAINT, BG, 0.5), false, None);
+    let feed_only = Panel { tab: Tab::Feed, title: String::new(), state: State::Idle, wait: None, body: Body::Feed };
+    let p = panel.unwrap_or(&feed_only);
+
+    for ((t, k, name), (_, a, _)) in TABS.iter().zip(tab_spans()) {
+        let on = p.tab == *t;
+        put(buf, row(0), a, &format!(" {k} {name} "), if on { TEXT } else { FAINT }, on, on.then_some(CAP));
     }
+    let x = tab_spans().last().map_or(1, |s| s.2) + 2;
+    let (end, note) = match &p.body {
+        Body::Feed => {
+            let note = "metadata only · bodies never read · delegate, fan and send-keys leave no trace";
+            (put(buf, row(0), x, &clip(note, area.width.saturating_sub(x + 4) as usize), FAINT, false, None), "")
+        }
+        Body::Nothing => (put(buf, row(0), x, "nothing selected", FAINT, false, None), ""),
+        body => {
+            let mut e = put(buf, row(0), x, &clip(&p.title, 28), TEXT, true, None);
+            if p.tab == Tab::Peek {
+                if let Some(w) = &p.wait {
+                    e = put(buf, row(0), e + 2, &format!("· waiting {w}"), NEEDS, false, None);
+                }
+                if let Body::Peek(pk) = body
+                    && !pk.kind.is_empty()
+                {
+                    let c = if pk.kind == "approval" { NEEDS } else { WORKING };
+                    e = put(buf, row(0), e + 2, &format!(" {} ", pk.kind.to_uppercase()), BG, true, Some(c));
+                }
+            } else {
+                e = put(buf, row(0), e + 2, &format!("· {}", p.state.label()), state_color(&p.state), false, None);
+            }
+            let note = match body {
+                Body::Peek(_) => "pane text, shown as data",
+                Body::Recap(r) if !r.empty => "from harness hooks · the agent's own words",
+                _ => "",
+            };
+            (e, note)
+        }
+    };
+    // A rule from the header text to the note on the right.
+    let w = area.width;
+    let note_x = w.saturating_sub(note.chars().count() as u16 + 2);
+    if end + 3 < note_x {
+        put(buf, row(0), end + 2, &"─".repeat((note_x - end - 3) as usize), mix(FAINT, BG, 0.5), false, None);
+    }
+    put(buf, row(0), note_x, note, FAINT, false, None);
+
+    let say = |buf: &mut Buffer, y: u16, s: &str, c: Color| {
+        put(buf, row(y), 3, &clip(s, w as usize - 4), c, false, None);
+    };
+    let jump = |buf: &mut Buffer| {
+        put(buf, row(FEED_ROWS - 1), w.saturating_sub(PEEK_JUMP_W + 2), PEEK_JUMP, WORKING, true, Some(mix(WORKING, BG, 0.16)));
+    };
+    match &p.body {
+        Body::Feed => feed_rows(buf, area, top, rows),
+        Body::Nothing => say(buf, 2, "Pick a card or a sidebar row to see it here.", FAINT),
+        Body::NoDaemon => say(buf, 2, "Peek and Recap read live panes. This map was read from a file.", DIM),
+        Body::Loading => say(buf, 2, "reading…", FAINT),
+        Body::Failed(e) => {
+            let x = put(buf, row(2), 3, "could not read it: ", NEEDS, false, None);
+            put(buf, row(2), x, &clip(e, (w - x - 1) as usize), DIM, false, None);
+        }
+        Body::NotWaiting => {
+            say(buf, 2, &format!("Peek reads the prompt an agent is blocked on. {} is {}: nothing to read.", p.title, p.state.label()), DIM);
+            say(buf, 3, "l shows its recap.", FAINT);
+        }
+        Body::Subagent { parent } => {
+            say(buf, 2, &format!("Peek and Recap read a pane. This subagent runs inside {parent}: select it to see them."), DIM)
+        }
+        Body::Peek(pk) if !pk.found => {
+            let x = put(buf, row(2), 3, "tuios can't read this prompt: ", DIM, false, None);
+            put(buf, row(2), x, &clip(&pk.reason, (w - x - 1) as usize), HI, false, None);
+            say(buf, 3, "Jump to the pane to see it and answer it.", FAINT);
+            jump(buf);
+        }
+        Body::Peek(pk) => {
+            // Six rows of prompt: its options, and as many of its last lines as fit above them.
+            let room = (FEED_ROWS - 2) as usize;
+            let opts: Vec<&String> = pk.options.iter().take(room).collect();
+            let mut lines: Vec<&String> = pk.lines.iter().collect();
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            let lines = &lines[lines.len().saturating_sub(room - opts.len())..];
+            let fence = mix(FAINT, BG, 0.8);
+            for (i, (s, c)) in lines.iter().map(|l| (l, HI)).chain(opts.iter().map(|o| (o, TEXT))).enumerate() {
+                let y = 1 + i as u16;
+                put(buf, row(y), 2, "┊", fence, false, None);
+                put(buf, row(y), 4, &clip(s, w as usize - 6), c, false, None);
+            }
+            if !pk.actions.is_empty() {
+                let x = put(buf, row(FEED_ROWS - 1), 2, "takes", FAINT, false, None);
+                put(buf, row(FEED_ROWS - 1), x + 1, &pk.actions.join(" · "), DIM, false, None);
+            }
+            jump(buf);
+        }
+        Body::Recap(r) if r.empty => {
+            say(buf, 2, "No activity recorded for this pane.", DIM);
+            let x = put(buf, row(3), 3, "Its harness may have no tuios hooks. To add them: ", FAINT, false, None);
+            put(buf, row(3), x, "tuios integration install claude-code", HI, false, None);
+        }
+        Body::Recap(r) => {
+            let mut y = 1;
+            let label = |buf: &mut Buffer, y: u16, k: &str| put(buf, row(y), 3, k, FAINT, false, None);
+            label(buf, y, "turns");
+            put(buf, row(y), 14, &format!("{} finished", r.turns), TEXT, false, None);
+            put(buf, row(y), 40, "commands", FAINT, false, None);
+            put(buf, row(y), 50, &format!("{} run", r.commands), TEXT, false, None);
+            y += 1;
+            label(buf, y, "files");
+            put(buf, row(y), 14, &clip(&r.files, w as usize - 16), TEXT, false, None);
+            y += 1;
+            if let Some((cmd, ok, age)) = &r.test {
+                label(buf, y, "last test");
+                let x = put(buf, row(y), 14, &clip(cmd, 50), DIM, false, None) + 2;
+                let (t, c) = if *ok { ("✓ passed", DONE) } else { ("✗ failed", NEEDS) };
+                let x = put(buf, row(y), x, t, c, true, None) + 2;
+                put(buf, row(y), x, age, FAINT, false, None);
+                y += 1;
+            }
+            if let Some(said) = &r.last_said {
+                label(buf, y, "last said");
+                put(buf, row(y), 14, &clip(&format!("“{said}”"), w as usize - 16), HI, false, None);
+                y += 1;
+            }
+            label(buf, y, "folder");
+            put(buf, row(y), 14, &clip(&r.folder, w as usize - 16), DIM, false, None);
+            say(buf, FEED_ROWS - 1, "refreshes when the agent's state changes", FAINT);
+        }
+    }
+}
+
+/// The interaction feed's entries, newest first, under the panel's strip.
+fn feed_rows(buf: &mut Buffer, area: Rect, top: u16, rows: &[FeedRow]) {
+    let row = |y| Rect { y: top + y, height: 1, ..area };
+    let w = area.width;
     if rows.is_empty() {
         put(buf, row(1), 2, "no messages yet", FAINT, false, None);
     }
@@ -1015,6 +1234,110 @@ mod tests {
             return;
         }
         assert_eq!(got, std::fs::read_to_string(path).unwrap_or_default(), "frame changed; review the diff, then rerun with UPDATE_GOLDEN=1");
+    }
+
+    fn panel_frame(p: &Panel) -> String {
+        let l = layout(&parse(FIXTURE).unwrap(), 118);
+        let area = Rect::new(0, 0, 118, l.height + chrome(true));
+        let mut buf = Buffer::empty(area);
+        draw(&mut buf, area, &l, &View { feed: Some(&[]), panel: Some(p), ..View::plain("") });
+        to_text(&buf)
+    }
+
+    fn needs(body: Body, tab: Tab) -> Panel {
+        Panel { tab, title: "Lint cleanup".into(), state: State::NeedsInput, wait: Some("4m 12s".into()), body }
+    }
+
+    #[test]
+    fn the_peek_jump_is_as_wide_as_the_clicks_think() {
+        assert_eq!(PEEK_JUMP.chars().count() as u16, PEEK_JUMP_W);
+    }
+
+    #[test]
+    fn a_read_prompt_shows_its_lines_options_answers_and_the_jump() {
+        let pk = Peek {
+            found: true,
+            kind: "approval".into(),
+            lines: vec!["Bash command".into(), "  npx eslint --fix src/".into(), "Do you want to proceed?".into(), "".into()],
+            options: vec!["1. Yes".into(), "2. No".into()],
+            actions: vec!["approve".into(), "deny".into()],
+            ..Peek::default()
+        };
+        let t = panel_frame(&needs(Body::Peek(pk), Tab::Peek));
+        for want in [" p PEEK ", "Lint cleanup", "· waiting 4m 12s", " APPROVAL ", "pane text, shown as data", "┊ Bash command", "┊ 2. No", "takes approve · deny", PEEK_JUMP.trim()] {
+            assert!(t.contains(want), "{want:?} missing:\n{t}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_too_long_for_the_panel_keeps_its_options_and_last_lines() {
+        let pk = Peek {
+            found: true,
+            lines: (1..=20).map(|i| format!("line {i}")).collect(),
+            options: vec!["1. Yes".into(), "2. No".into()],
+            ..Peek::default()
+        };
+        let t = panel_frame(&needs(Body::Peek(pk), Tab::Peek));
+        assert!(t.contains("┊ line 20") && t.contains("┊ line 17") && !t.contains("┊ line 16") && t.contains("┊ 2. No"), "{t}");
+    }
+
+    #[test]
+    fn an_unreadable_prompt_gives_the_reason_and_the_jump() {
+        let pk = Peek { found: false, kind: "question".into(), reason: "no rule of claude-code reads a prompt".into(), ..Peek::default() };
+        let t = panel_frame(&needs(Body::Peek(pk), Tab::Peek));
+        assert!(t.contains("tuios can't read this prompt: no rule") && t.contains(" QUESTION ") && t.contains(PEEK_JUMP.trim()), "{t}");
+    }
+
+    #[test]
+    fn a_recap_hides_rows_it_has_no_data_for() {
+        let r = RecapView {
+            turns: 12,
+            commands: 92,
+            files: "a.ts, b.ts +3 more".into(),
+            folder: "~/work/app".into(),
+            last_said: None,
+            test: None,
+            empty: false,
+        };
+        let p = Panel { tab: Tab::Recap, title: "Orchestrator".into(), state: State::Working, wait: None, body: Body::Recap(r) };
+        let t = panel_frame(&p);
+        assert!(t.contains("12 finished") && t.contains("92 run") && t.contains("a.ts, b.ts +3 more") && t.contains("~/work/app"), "{t}");
+        assert!(!t.contains("last test") && !t.contains("last said") && t.contains("· working"), "{t}");
+    }
+
+    #[test]
+    fn an_empty_recap_says_how_to_add_hooks() {
+        let r = RecapView { turns: 0, commands: 0, files: "none".into(), folder: String::new(), last_said: None, test: None, empty: true };
+        let p = Panel { tab: Tab::Recap, title: "Spare".into(), state: State::Idle, wait: None, body: Body::Recap(r) };
+        assert!(panel_frame(&p).contains("tuios integration install claude-code"));
+    }
+
+    #[test]
+    fn pane_text_with_control_characters_cannot_take_the_map_down() {
+        let pk = Peek {
+            found: true,
+            kind: "app\nroval".into(),
+            lines: vec!["\x1b[31mred\x1b[0m".into(), "bell\x07 tab\t cr\r".into()],
+            options: vec!["1. \nYes".into()],
+            actions: vec!["approve\n".into()],
+            ..Peek::default()
+        };
+        let t = panel_frame(&needs(Body::Peek(pk), Tab::Peek));
+        assert!(t.contains("[31mred") && !t.contains('\x1b') && !t.contains('\x07'));
+        let r = RecapView { turns: 1, commands: 1, files: "a\nb".into(), folder: "x\ty".into(), last_said: Some("hi\r\nthere".into()), test: Some(("t\n".into(), true, "now".into())), empty: false };
+        panel_frame(&Panel { tab: Tab::Recap, title: "t\x07".into(), state: State::Idle, wait: None, body: Body::Recap(r) });
+    }
+
+    #[test]
+    fn a_needs_you_row_in_the_sidebar_shows_its_wait() {
+        let l = layout(&parse(FIXTURE).unwrap(), 86);
+        let lint = l.nodes.iter().position(|n| n.title == "Lint cleanup").unwrap();
+        let sb = Sidebar { rows: vec![SideRow::Head(State::NeedsInput, 1), SideRow::Agent(lint)], waits: HashMap::from([(lint, "4m".into())]), ..Sidebar::default() };
+        let area = Rect::new(0, 0, 118, l.height + CHROME);
+        let mut buf = Buffer::empty(area);
+        draw(&mut buf, area, &l, &View { sidebar: Some(&sb), ..View::plain("") });
+        let row = to_text(&buf).lines().nth(3).unwrap().to_string();
+        assert!(row.contains("Lint cleanup") && row.contains("4m"), "{row}");
     }
 
     #[test]

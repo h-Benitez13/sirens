@@ -73,7 +73,7 @@
  SELECTED
    nothing selected  ·  arrows or click to pick a card
 
- RECENT INTERACTION  metadata only · message bodies are never read · delegate, fan and send-keys leave no trace  ────
+  f FEED   p PEEK   l RECAP   metadata only · bodies never read · delegate, fan and send-keys leave no trace  ─────
    4s ago   msg   Closed pane (gone) → Orchestrator                                               ? claimed  ○ faded
    5s ago   msg   Research → you                                                                  ✓ proven   ○ faded
    6s ago   ask   Orchestrator → Beta lead                                                        ✓ proven   ● on map

@@ -66,6 +66,9 @@ pub struct Agent {
     pub state: State,
     pub parent: Option<Key>,
     pub subagents: Vec<Subagent>,
+    /// When the pane entered its current state, unix nanoseconds (`agent_state_at`). How long
+    /// an agent has waited on you is measured from here.
+    pub state_since: Option<u64>,
 }
 
 impl Agent {
@@ -96,6 +99,8 @@ struct Row {
     parent: Option<ParentRef>,
     #[serde(default)]
     subagent_list: Vec<SubRow>,
+    #[serde(default)]
+    agent_state_at: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +142,8 @@ pub fn parse(json: &str) -> Result<Vec<Agent>> {
                     running: s.state == "running",
                 })
                 .collect(),
+            // 0 is what an unset clock looks like: treat it as unknown.
+            state_since: r.agent_state_at.filter(|&t| t > 0),
         })
         .collect())
 }
@@ -159,6 +166,18 @@ mod tests {
         assert!(agents.iter().filter(|a| a.parent.is_none()).count() >= 6);
         let child = agents.iter().find(|a| a.parent.is_some()).unwrap();
         assert!(agents.iter().any(|a| Some(&a.key) == child.parent.as_ref()));
+    }
+
+    #[test]
+    fn the_time_a_state_began_is_read_and_zero_means_unknown() {
+        let json = r#"{"agents":[
+            {"session":"s","window_id":"a","state":"needs_input","agent_state_at":1796757902407395000},
+            {"session":"s","window_id":"b","state":"idle","agent_state_at":0},
+            {"session":"s","window_id":"c","state":"idle"}]}"#;
+        let a = parse(json).unwrap();
+        assert_eq!(a[0].state_since, Some(1796757902407395000));
+        assert_eq!(a[1].state_since, None);
+        assert_eq!(a[2].state_since, None);
     }
 
     #[test]

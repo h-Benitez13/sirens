@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod events;
+pub mod inspect;
 pub mod interactions;
 pub mod layout;
 pub mod model;
@@ -16,6 +17,7 @@ use anyhow::{Context, Result};
 use app::{Action, App, Dir};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use model::Agent;
+use render::Tab;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use std::path::PathBuf;
@@ -114,6 +116,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
     let mut app = App::new(Vec::new(), debug_clicks, std::env::var("TUIOS_SESSION").ok().filter(|s| !s.is_empty()));
     app.show_feed = true;
     app.show_sidebar = true;
+    app.inspect_live = matches!(source, Source::Tuios(_));
     app.now_ns = unix_ns();
     let width = terminal.size()?.width;
     match source.load() {
@@ -137,6 +140,10 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
         app.now_ns = unix_ns();
         let l = app.layout(size.width);
         app.scroll = app.scroll.min(app.max_scroll(&l, size.height));
+        // Peek and Recap are read off the UI thread; the answer comes back as a message.
+        if let (Some((tab, key, stamp)), Source::Tuios(t)) = (app.wanted(&l, size.height), source) {
+            inspect_in_background(t.clone(), tab, key, stamp, tx.clone());
+        }
         if redraw {
             let (sel, detail, flash) = (app.index(&l), app.detail(&l), app.flashing(&l));
             let (scroll, link) = (app.scroll, app.link);
@@ -146,6 +153,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
             let spin = (app.now_ns / IDLE_REDRAW.as_nanos() as u64) as usize;
             let feed = app.feed_visible(size.height).then(|| app.feed());
             let side = app.sidebar_visible(size.width).then(|| app.sidebar(&l, size.height));
+            let panel = app.feed_visible(size.height).then(|| app.panel(&l));
             let (wires, cross) = app.wires(&l);
             terminal.draw(|f| {
                 let area = f.area();
@@ -161,6 +169,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
                     cross: &cross,
                     spin: Some(spin),
                     sidebar: side.as_ref(),
+                    panel: panel.as_ref(),
                 };
                 render::draw(f.buffer_mut(), area, &l, &view);
             })?;
@@ -184,12 +193,14 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
                 app.add_interactions(v);
             }
             Msg::Mail(Err(e)) => app.say(format!("mail read failed: {e}"), Some(Duration::from_secs(8))),
+            Msg::Inspect(tab, key, stamp, r) => app.got(tab, key, stamp, r),
             Msg::Input(Event::Key(k)) if k.kind == KeyEventKind::Press => match k.code {
                 KeyCode::Char('q') => break,
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break,
                 KeyCode::Esc => app.sel = None,
                 KeyCode::Char('r') => match source.load() {
                     Ok(a) => {
+                        app.forget_inspect();
                         app.set_agents(a, size.width);
                         app.say("refreshed", Some(Duration::from_secs(2)));
                     }
@@ -203,7 +214,9 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
                 KeyCode::BackTab => app.tab(&l, true),
                 KeyCode::Char('n') => app.next_needs(&l),
                 KeyCode::Char('i') => app.show_lines = !app.show_lines,
-                KeyCode::Char('f') => app.show_feed = !app.show_feed,
+                KeyCode::Char('f') => app.choose_tab(&l, Tab::Feed, size.height, true),
+                KeyCode::Char('p') => app.choose_tab(&l, Tab::Peek, size.height, true),
+                KeyCode::Char('l') => app.choose_tab(&l, Tab::Recap, size.height, true),
                 KeyCode::Char('s') if size.width < render::SIDEBAR_MIN_WIDTH => {
                     app.say(format!("the sidebar needs {} columns", render::SIDEBAR_MIN_WIDTH), Some(Duration::from_secs(3)))
                 }
@@ -238,6 +251,18 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, source: &Source, debug_cl
         }
     }
     Ok(())
+}
+
+/// Read one pane's Peek or Recap on a thread of its own and send the answer back. A slow or
+/// stuck `tuios` call only leaves that panel on "reading…"; the map keeps drawing.
+fn inspect_in_background(t: Tuios, tab: Tab, key: model::Key, stamp: String, tx: std::sync::mpsc::Sender<Msg>) {
+    thread::spawn(move || {
+        let r = match tab {
+            Tab::Peek => t.peek_prompt(&key.session, &key.window).and_then(|j| inspect::parse_peek(&j)).map(inspect::Inspect::Peek),
+            _ => t.recap(&key.session, &key.window).and_then(|j| inspect::parse_recap(&j)).map(inspect::Inspect::Recap),
+        };
+        let _ = tx.send(Msg::Inspect(tab, key, stamp, r.map_err(|e| format!("{e:#}"))));
+    });
 }
 
 /// Unix time in nanoseconds, the unit tuios stamps mail with.
