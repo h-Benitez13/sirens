@@ -3,8 +3,10 @@
 //! arrives or a coalesced read comes due.
 
 use super::events::{classify, Coalescer, Kind, TYPES};
+use super::inspect::Inspect;
 use super::interactions::Interaction;
-use super::model::Agent;
+use super::model::{Agent, Key};
+use super::render::Tab;
 use super::tuios::Tuios;
 use super::Source;
 use crossterm::event::Event;
@@ -25,6 +27,8 @@ pub enum Msg {
     /// Recent messages from one or more mail rings, or why one could not be read.
     Mail(Result<Vec<Interaction>, String>),
     Link(Link),
+    /// A Peek or Recap for one pane, read for the agent stamp it carries.
+    Inspect(Tab, Key, String, Result<Inspect, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

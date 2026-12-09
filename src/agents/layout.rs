@@ -118,7 +118,9 @@ struct Local {
     edges: Vec<Edge>,
 }
 
-/// The text on a session box's top border.
+/// The title room a session box reserves on its top border. The renderer draws a richer title
+/// (name, agent count, needs-you alert) and drops parts of it to fit this room, so changing the
+/// drawn title never moves the layout.
 pub fn session_title(name: &str) -> String {
     format!(" session · {name} ")
 }

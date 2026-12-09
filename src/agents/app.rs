@@ -4,7 +4,11 @@
 use super::interactions::{Interaction, MailKind};
 use super::layout::{layout_ranked, Kind, Layout, Node, Ranks};
 use super::model::{Agent, Key, State};
-use super::render::{self, button_at, FeedRow, Wire, FEED_ENTRIES, FEED_MIN_HEIGHT, FEED_ROWS};
+use super::inspect::{Inspect, Peek, Recap};
+use super::render::{
+    self, button_at, Body, Detail, FeedRow, Panel, RecapView, SideRow, Sidebar, Tab, Wire, FEED_ENTRIES, FEED_MIN_HEIGHT,
+    FEED_ROWS,
+};
 use super::route::{route, Grid, Path};
 use super::stream::Link;
 use std::collections::hash_map::DefaultHasher;
@@ -102,6 +106,18 @@ pub struct App {
     pub show_lines: bool,
     /// `f`: show the feed (it also hides itself on a short terminal).
     pub show_feed: bool,
+    /// `s`: show the attention sidebar (it also hides itself on a narrow terminal).
+    pub show_sidebar: bool,
+    /// The map reads a live daemon, so Peek and Recap can ask it about a pane.
+    pub inspect_live: bool,
+    /// A tab chosen with `f`, `p`, `l` or a click, for the selection it was chosen on. Another
+    /// selection goes back to the automatic tab.
+    pin: Option<(Tab, Option<NodeId>)>,
+    /// Peek and Recap answers by pane, each with the stamp of the agent it was read for. A new
+    /// stamp (the agent changed state, say) reads it again.
+    peeks: HashMap<Key, (String, Result<Peek, String>)>,
+    recaps: HashMap<Key, (String, Result<Recap, String>)>,
+    in_flight: HashSet<(Key, Tab)>,
     routes: Routes,
 }
 
@@ -123,8 +139,14 @@ impl App {
             seen: HashSet::new(),
             now_ns: 0,
             show_lines: true,
-            // Off here so a bare `App` is the plain map. The live loop turns it on.
+            // Off here so a bare `App` is the plain map. The live loop turns them on.
             show_feed: false,
+            show_sidebar: false,
+            inspect_live: false,
+            pin: None,
+            peeks: HashMap::new(),
+            recaps: HashMap::new(),
+            in_flight: HashSet::new(),
             routes: Routes::default(),
         }
     }
@@ -264,8 +286,205 @@ impl App {
             .collect()
     }
 
+    /// Whether the sidebar is on screen at this terminal width.
+    pub fn sidebar_visible(&self, width: u16) -> bool {
+        self.show_sidebar && width >= render::SIDEBAR_MIN_WIDTH
+    }
+
+    /// The map's first column and width on a screen `width` columns wide.
+    pub fn map_cols(&self, width: u16) -> (u16, u16) {
+        render::map_cols(width, self.sidebar_visible(width))
+    }
+
+    /// The map laid out for a screen `width` columns wide: beside the sidebar when it shows.
     pub fn layout(&self, width: u16) -> Layout {
-        layout_ranked(&self.agents, width, &self.ranks)
+        layout_ranked(&self.agents, self.map_cols(width).1, &self.ranks)
+    }
+
+    /// The sidebar for a screen `height` rows tall: every agent grouped by urgency (needs you,
+    /// working, idle, done, then anything else), in map order within a group. When the rows do
+    /// not fit, the window slides so the selected agent stays in it.
+    pub fn sidebar(&self, l: &Layout, height: u16) -> Sidebar {
+        let urgency = |s: &State| match s {
+            State::NeedsInput => 0,
+            State::Working => 1,
+            State::Idle => 2,
+            State::Done => 3,
+            State::Other(_) => 4,
+        };
+        let mut agents: Vec<usize> = (0..l.nodes.len()).filter(|&i| l.nodes[i].kind == Kind::Agent).collect();
+        agents.sort_by_key(|&i| urgency(&l.nodes[i].state));
+        let mut rows = Vec::new();
+        for group in agents.chunk_by(|&a, &b| urgency(&l.nodes[a].state) == urgency(&l.nodes[b].state)) {
+            if !rows.is_empty() {
+                rows.push(SideRow::Gap);
+            }
+            rows.push(SideRow::Head(l.nodes[group[0]].state.clone(), group.len()));
+            rows.extend(group.iter().map(|&i| SideRow::Agent(i)));
+        }
+        // The heading takes the first row and the scroll note the last.
+        let room = self.page(height).saturating_sub(2) as usize;
+        if rows.len() > room {
+            let sel = self.index(l).and_then(|s| rows.iter().position(|r| *r == SideRow::Agent(s)));
+            let skip = sel.map_or(0, |at| (at + 1).saturating_sub(room));
+            rows = rows.into_iter().skip(skip).take(room).collect();
+        }
+        let (top, bottom) = (self.scroll, self.scroll + self.page(height));
+        let waits = rows
+            .iter()
+            .filter_map(|r| if let SideRow::Agent(i) = r { Some(*i) } else { None })
+            .filter_map(|i| Some((i, wait_text(self.waited(&l.nodes[i])?, false))))
+            .collect();
+        Sidebar {
+            rows,
+            above: l.sessions.iter().filter(|s| s.rect.y + s.rect.h <= top).count(),
+            below: l.sessions.iter().filter(|s| s.rect.y >= bottom).count(),
+            waits,
+        }
+    }
+
+    /// How long an agent that needs you has waited, measured from when its state began.
+    fn waited(&self, n: &Node) -> Option<u64> {
+        if n.kind != Kind::Agent || n.state != State::NeedsInput {
+            return None;
+        }
+        let since = self.agents.iter().find(|a| a.key == n.key)?.state_since?;
+        Some(self.now_ns.saturating_sub(since))
+    }
+
+    /// The bottom panel's tab: the one chosen for this selection, else by the selection. A
+    /// card that needs you shows its prompt, any other card its recap, no card the feed.
+    pub fn panel_tab(&self, l: &Layout) -> Tab {
+        if let Some((t, on)) = &self.pin
+            && *on == self.sel
+        {
+            return *t;
+        }
+        match self.index(l).map(|i| &l.nodes[i]) {
+            None => Tab::Feed,
+            Some(n) if n.kind == Kind::Agent && n.state == State::NeedsInput => Tab::Peek,
+            Some(_) => Tab::Recap,
+        }
+    }
+
+    /// `f`, `p` or `l`: show that tab. Pressed again on the tab already showing, the key hides
+    /// the panel (as `f` always has). A click on a tab only shows it (`toggle` false).
+    pub fn choose_tab(&mut self, l: &Layout, t: Tab, height: u16, toggle: bool) {
+        if height < FEED_MIN_HEIGHT {
+            self.say(format!("the panel needs {FEED_MIN_HEIGHT} rows"), Some(Duration::from_secs(3)));
+            return;
+        }
+        if toggle && self.show_feed && self.panel_tab(l) == t {
+            self.show_feed = false;
+            return;
+        }
+        self.show_feed = true;
+        self.pin = Some((t, self.sel.clone()));
+    }
+
+    /// The Peek or Recap the panel shows and does not yet have for the agent as it is now.
+    /// Marks it in flight, so it is asked for once; `got` takes the answer.
+    pub fn wanted(&mut self, l: &Layout, height: u16) -> Option<(Tab, Key, String)> {
+        if !self.inspect_live || !self.feed_visible(height) {
+            return None;
+        }
+        let tab = self.panel_tab(l);
+        let n = &l.nodes[self.index(l)?];
+        if n.kind != Kind::Agent || tab == Tab::Feed || (tab == Tab::Peek && n.state != State::NeedsInput) {
+            return None;
+        }
+        let st = stamp(self.agents.iter().find(|a| a.key == n.key)?);
+        let have = match tab {
+            Tab::Peek => self.peeks.get(&n.key).map(|e| &e.0),
+            _ => self.recaps.get(&n.key).map(|e| &e.0),
+        };
+        let job = (n.key.clone(), tab);
+        if have == Some(&st) || self.in_flight.contains(&job) {
+            return None;
+        }
+        self.in_flight.insert(job);
+        Some((tab, n.key.clone(), st))
+    }
+
+    /// An answer from the worker. A failure is kept too, so it is not asked again until the
+    /// agent changes.
+    pub fn got(&mut self, tab: Tab, key: Key, stamp: String, r: Result<Inspect, String>) {
+        self.in_flight.remove(&(key.clone(), tab));
+        match (tab, r) {
+            (Tab::Peek, Ok(Inspect::Peek(p))) => {
+                self.peeks.insert(key, (stamp, Ok(p)));
+            }
+            (Tab::Recap, Ok(Inspect::Recap(r))) => {
+                self.recaps.insert(key, (stamp, Ok(r)));
+            }
+            (Tab::Peek, Err(e)) => {
+                self.peeks.insert(key, (stamp, Err(e)));
+            }
+            (Tab::Recap, Err(e)) => {
+                self.recaps.insert(key, (stamp, Err(e)));
+            }
+            _ => {}
+        }
+    }
+
+    /// `r`: read Peek and Recap again too.
+    pub fn forget_inspect(&mut self) {
+        self.peeks.clear();
+        self.recaps.clear();
+    }
+
+    /// What the bottom panel shows now. A stale answer stays on screen while the fresh one is
+    /// read, so the panel does not blink on every state change.
+    pub fn panel(&self, l: &Layout) -> Panel {
+        let tab = self.panel_tab(l);
+        let Some(i) = self.index(l) else {
+            let body = if tab == Tab::Feed { Body::Feed } else { Body::Nothing };
+            return Panel { tab, title: String::new(), state: State::Idle, wait: None, body };
+        };
+        let n = &l.nodes[i];
+        let agent = self.agents.iter().find(|a| a.key == n.key);
+        let body = match tab {
+            Tab::Feed => Body::Feed,
+            _ if n.kind == Kind::Subagent => Body::Subagent { parent: agent.map_or(String::new(), |a| a.name.clone()) },
+            _ if !self.inspect_live => Body::NoDaemon,
+            Tab::Peek if n.state != State::NeedsInput => Body::NotWaiting,
+            Tab::Peek => match self.peeks.get(&n.key) {
+                None => Body::Loading,
+                Some((_, Ok(p))) => Body::Peek(p.clone()),
+                Some((_, Err(e))) => Body::Failed(e.clone()),
+            },
+            Tab::Recap => match self.recaps.get(&n.key) {
+                None => Body::Loading,
+                Some((_, Ok(r))) => Body::Recap(self.recap_view(r)),
+                Some((_, Err(e))) => Body::Failed(e.clone()),
+            },
+        };
+        Panel { tab, title: n.title.clone(), state: n.state.clone(), wait: self.waited(n).map(|w| wait_text(w, true)), body }
+    }
+
+    fn recap_view(&self, r: &Recap) -> RecapView {
+        let base = |p: &String| p.rsplit('/').next().unwrap_or(p).to_string();
+        let mut files = r.files.iter().map(base).collect::<Vec<_>>().join(", ");
+        let more = r.files_total.saturating_sub(r.files.len() as u64);
+        if files.is_empty() {
+            files = "none".into();
+        } else if more > 0 {
+            files.push_str(&format!(" +{more} more"));
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        let folder = match r.folder.strip_prefix(&home) {
+            Some(rest) if !home.is_empty() => format!("~{rest}"),
+            _ => r.folder.clone(),
+        };
+        RecapView {
+            turns: r.turns,
+            commands: r.commands,
+            files,
+            folder,
+            last_said: r.last_said.clone(),
+            test: r.test.as_ref().map(|t| (t.cmdline.clone(), t.ok, age_text(self.now_ns.saturating_sub(t.at)))),
+            empty: r.is_empty(),
+        }
     }
 
     pub fn say(&mut self, text: impl Into<String>, lasts: Option<Duration>) {
@@ -322,6 +541,9 @@ impl App {
 
         self.agents = agents;
         self.loaded = true;
+        let live: HashSet<&Key> = self.agents.iter().map(|a| &a.key).collect();
+        self.peeks.retain(|k, _| live.contains(k));
+        self.recaps.retain(|k, _| live.contains(k));
         let l = self.layout(width);
         if self.index(&l).is_none() {
             self.sel = None;
@@ -405,9 +627,24 @@ impl App {
     }
 
     /// Where on the map a screen cell falls, as layout coordinates. `None` outside the map.
-    fn to_layout(&self, col: u16, row: u16, height: u16) -> Option<(u16, u16)> {
+    fn to_layout(&self, col: u16, row: u16, size: (u16, u16)) -> Option<(u16, u16)> {
+        let (mx, mw) = self.map_cols(size.0);
+        let x = col.checked_sub(mx).filter(|&x| x < mw)?;
         let ry = row.checked_sub(1)?;
-        (ry < self.page(height)).then_some((col, ry + self.scroll))
+        (ry < self.page(size.1)).then_some((x, ry + self.scroll))
+    }
+
+    /// The node a click on the sidebar lands on, if any.
+    fn sidebar_hit(&self, l: &Layout, col: u16, row: u16, size: (u16, u16)) -> Option<usize> {
+        if !self.sidebar_visible(size.0) || col >= render::SIDE_W {
+            return None;
+        }
+        // Row 1 is the sidebar's heading; its rows start under it.
+        let at = row.checked_sub(2)? as usize;
+        match self.sidebar(l, size.1).rows.get(at)? {
+            SideRow::Agent(i) => Some(*i),
+            _ => None,
+        }
     }
 
     /// A left click at a screen cell. First click selects; a click on the selected node, or
@@ -420,15 +657,27 @@ impl App {
         }
         if self.feed_visible(h) {
             let top = render::feed_top(h);
+            if row == top {
+                if let Some(t) = render::tab_at(col) {
+                    self.choose_tab(l, t, h, false);
+                }
+                return Action::None;
+            }
             if row > top && row < top + FEED_ROWS {
-                return self.click_feed(l, (row - top - 1) as usize, h);
+                return match self.panel_tab(l) {
+                    Tab::Feed => self.click_feed(l, (row - top - 1) as usize, h),
+                    // The Peek body's last row holds a jump to answer in the pane.
+                    Tab::Peek if row == top + FEED_ROWS - 1 && col >= w.saturating_sub(render::PEEK_JUMP_W + 2) => self.jump(l),
+                    _ => Action::None,
+                };
             }
         }
-        let hit = self
-            .to_layout(col, row, h)
-            .and_then(|(x, y)| l.nodes.iter().position(|n| n.rect.contains(x, y)));
+        // A sidebar row and its card are the same node: one click selects, a second jumps.
+        let hit = self.sidebar_hit(l, col, row, size).or_else(|| {
+            self.to_layout(col, row, size).and_then(|(x, y)| l.nodes.iter().position(|n| n.rect.contains(x, y)))
+        });
         if self.debug_clicks {
-            let at = self.to_layout(col, row, h);
+            let at = self.to_layout(col, row, size);
             let what = hit.map_or("nothing".to_string(), |i| l.nodes[i].title.clone());
             self.say(format!("click col {col} row {row} → layout {at:?} → {what}"), None);
         }
@@ -465,22 +714,18 @@ impl App {
         }
     }
 
-    /// The two lines of the detail panel for the selected node.
-    pub fn detail(&self, l: &Layout) -> Option<(String, String)> {
+    /// The detail panel for the selected node: its state, title and labelled fields.
+    pub fn detail(&self, l: &Layout) -> Option<Detail> {
         let n = &l.nodes[self.index(l)?];
         let agent = self.agents.iter().find(|a| a.key == n.key)?;
-        Some(match n.kind {
+        let fields = match n.kind {
             Kind::Subagent => {
                 let sub = agent.subagents.iter().find(|s| Some(&s.id) == n.sub.as_ref());
-                (
-                    format!("{} {}   subagent", super::render::glyph(&n.state), n.title),
-                    format!(
-                        "{} · subagent of {} · {}",
-                        n.key.session,
-                        agent.name,
-                        sub.map_or("", |s| s.description.as_str())
-                    ),
-                )
+                vec![
+                    ("session", n.key.session.clone()),
+                    ("subagent of", agent.name.clone()),
+                    ("task", sub.map_or(String::new(), |s| s.description.clone())),
+                ]
             }
             Kind::Agent => {
                 let parent = agent
@@ -490,20 +735,16 @@ impl App {
                     .unwrap_or_else(|| "none".into());
                 let kids = self.agents.iter().filter(|a| a.parent.as_ref() == Some(&agent.key)).count();
                 let subs = agent.running_subagents().count();
-                (
-                    format!("{} {}   {}", super::render::glyph(&n.state), n.title, n.state.label()),
-                    format!(
-                        "{} · {} · parent {} · {} children · {} sub +{} done",
-                        n.key.session,
-                        n.key.short(),
-                        parent,
-                        kids,
-                        subs,
-                        agent.finished_subagents()
-                    ),
-                )
+                vec![
+                    ("session", n.key.session.clone()),
+                    ("pane", n.key.short().to_string()),
+                    ("parent", parent),
+                    ("children", kids.to_string()),
+                    ("subagents", format!("{subs} running · {} done", agent.finished_subagents())),
+                ]
             }
-        })
+        };
+        Some(Detail { state: n.state.clone(), subagent: n.kind == Kind::Subagent, title: n.title.clone(), fields })
     }
 }
 
@@ -522,6 +763,24 @@ fn age_text(ns: u64) -> String {
 fn signature(a: &Agent) -> String {
     let running: Vec<&str> = a.running_subagents().map(|s| s.id.as_str()).collect();
     format!("{}|{}|{}|{}", a.name, a.state.label(), running.join(","), a.finished_subagents())
+}
+
+/// What a Peek or Recap was read for: the card, and when its state began. Either changing
+/// means the pane has moved on, so it is read again.
+fn stamp(a: &Agent) -> String {
+    format!("{}|{}", signature(a), a.state_since.unwrap_or(0))
+}
+
+/// "4m" (short, for the sidebar) or "4m 12s" (long, for the panel).
+fn wait_text(ns: u64, long: bool) -> String {
+    let s = ns / SECOND;
+    match (s, long) {
+        (0..=59, _) => format!("{s}s"),
+        (60..=3599, false) => format!("{}m", s / 60),
+        (60..=3599, true) => format!("{}m {}s", s / 60, s % 60),
+        (_, false) => format!("{}h", s / 3600),
+        (_, true) => format!("{}h {}m", s / 3600, s / 60 % 60),
+    }
 }
 
 /// The nearest node in a direction. A row of text is about twice as tall as a column is wide,
@@ -573,6 +832,245 @@ mod tests {
 
     fn at(l: &Layout, title: &str) -> usize {
         l.nodes.iter().position(|n| n.title == title).unwrap_or_else(|| panic!("no node {title}"))
+    }
+
+    fn side_app(width: u16) -> (App, Layout) {
+        let mut a = App::new(parse(FIXTURE).unwrap(), false, Some("alpha".into()));
+        a.show_sidebar = true;
+        let l = a.layout(width);
+        (a, l)
+    }
+
+    fn side_agents(sb: &Sidebar) -> Vec<usize> {
+        sb.rows.iter().filter_map(|r| if let SideRow::Agent(i) = r { Some(*i) } else { None }).collect()
+    }
+
+    #[test]
+    fn the_sidebar_groups_every_agent_by_urgency_in_map_order() {
+        let (a, l) = side_app(118);
+        let sb = a.sidebar(&l, 200);
+        let heads: Vec<(&str, usize)> =
+            sb.rows.iter().filter_map(|r| if let SideRow::Head(s, n) = r { Some((render::group_label(s), *n)) } else { None }).collect();
+        assert_eq!(heads.iter().map(|h| h.0).collect::<Vec<_>>(), ["NEEDS YOU", "WORKING", "IDLE", "DONE"]);
+        let agents = side_agents(&sb);
+        assert_eq!(agents.len(), 17, "every agent, no subagents");
+        assert_eq!(heads.iter().map(|h| h.1).sum::<usize>(), 17);
+        assert!(agents.iter().all(|&i| l.nodes[i].kind == Kind::Agent));
+        for s in [State::NeedsInput, State::Working, State::Idle, State::Done] {
+            let group: Vec<usize> = agents.iter().copied().filter(|&i| l.nodes[i].state == s).collect();
+            assert!(group.windows(2).all(|w| w[0] < w[1]), "{s:?} keeps map order");
+        }
+    }
+
+    #[test]
+    fn a_sidebar_row_and_its_card_select_the_same_node() {
+        let (mut a, l) = side_app(118);
+        let size = (118, 80);
+        let lint = at(&l, "Lint cleanup");
+        let row = a.sidebar(&l, size.1).rows.iter().position(|r| *r == SideRow::Agent(lint)).unwrap() as u16 + 2;
+        assert_eq!(a.click(&l, 5, row, size), Action::None);
+        assert_eq!(a.index(&l), Some(lint));
+        assert!(matches!(a.click(&l, 5, row, size), Action::Jump(_)), "a second click jumps, as on a card");
+
+        a.sel = None;
+        let r = l.nodes[lint].rect;
+        let (mx, _) = a.map_cols(size.0);
+        assert_eq!(a.click(&l, mx + r.x + 1, r.y - a.scroll + 2, size), Action::None);
+        assert_eq!(a.index(&l), Some(lint));
+    }
+
+    #[test]
+    fn with_the_sidebar_the_map_starts_after_it_and_ends_before_the_scrollbar() {
+        let (a, _) = side_app(118);
+        let size = (118, 80);
+        assert_eq!(a.to_layout(render::MAP_X + 3, 5, size), Some((3, 4)));
+        assert_eq!(a.to_layout(3, 5, size), None, "that column is the sidebar");
+        assert_eq!(a.to_layout(117, 5, size), None, "the last column is the scrollbar");
+    }
+
+    #[test]
+    fn the_sidebar_hides_under_100_columns_and_the_map_gets_the_width_back() {
+        let (a, _) = side_app(99);
+        assert!(!a.sidebar_visible(99));
+        assert_eq!(a.map_cols(99), (0, 99));
+        assert!(a.sidebar_visible(100));
+        assert_eq!(a.map_cols(100), (render::MAP_X, 100 - render::MAP_X - 1));
+        assert!(a.layout(118).width <= 118 - render::MAP_X - 1);
+    }
+
+    #[test]
+    fn a_short_sidebar_slides_to_keep_the_selection_in_it() {
+        let (mut a, l) = side_app(118);
+        let last = *side_agents(&a.sidebar(&l, 200)).last().unwrap();
+        a.select(&l, last);
+        let height = render::CHROME + 8; // 8 map rows: a heading, 6 rows, the scroll note
+        let sb = a.sidebar(&l, height);
+        assert_eq!(sb.rows.len(), 6);
+        assert!(sb.rows.contains(&SideRow::Agent(last)));
+    }
+
+    #[test]
+    fn the_sidebar_counts_sessions_scrolled_out_of_sight() {
+        let (mut a, l) = side_app(118);
+        let height = render::CHROME + 20;
+        let sb = a.sidebar(&l, height);
+        assert_eq!(sb.above, 0);
+        assert_eq!(sb.below, l.sessions.iter().filter(|s| s.rect.y >= 20).count());
+        assert!(sb.below > 0, "the fixture is taller than 20 rows beside the sidebar");
+        a.scroll = a.max_scroll(&l, height);
+        let sb = a.sidebar(&l, height);
+        assert_eq!(sb.below, 0);
+    }
+
+    #[test]
+    fn a_key_that_selects_an_off_screen_card_can_be_followed_into_view() {
+        let (mut a, l) = side_app(118);
+        let height = render::CHROME + 20;
+        a.next_needs(&l);
+        a.next_needs(&l);
+        let r = l.nodes[a.index(&l).unwrap()].rect;
+        a.follow(&l, height);
+        assert!(r.y >= a.scroll && r.y + r.h <= a.scroll + 20, "card {r:?} on screen at scroll {}", a.scroll);
+    }
+
+    /// A live-looking app with the panel on and room for it.
+    fn inspecting() -> (App, Layout, u16) {
+        let (mut a, l) = app();
+        a.inspect_live = true;
+        a.show_feed = true;
+        (a, l, 60)
+    }
+
+    #[test]
+    fn the_panel_tab_follows_the_selection_until_one_is_chosen() {
+        let (mut a, l, h) = inspecting();
+        assert_eq!(a.panel_tab(&l), Tab::Feed, "nothing selected shows the feed");
+        a.select(&l, at(&l, "Lint cleanup"));
+        assert_eq!(a.panel_tab(&l), Tab::Peek, "a card that needs you shows its prompt");
+        a.select(&l, at(&l, "Orchestrator"));
+        assert_eq!(a.panel_tab(&l), Tab::Recap, "any other card shows its recap");
+
+        a.choose_tab(&l, Tab::Feed, h, true);
+        assert_eq!(a.panel_tab(&l), Tab::Feed, "a chosen tab holds");
+        a.select(&l, at(&l, "Lint cleanup"));
+        assert_eq!(a.panel_tab(&l), Tab::Peek, "a new selection goes back to auto");
+    }
+
+    #[test]
+    fn the_key_of_the_tab_showing_hides_the_panel_and_a_click_does_not() {
+        let (mut a, l, h) = inspecting();
+        a.choose_tab(&l, Tab::Feed, h, false);
+        assert!(a.show_feed, "a click only shows");
+        a.choose_tab(&l, Tab::Feed, h, true);
+        assert!(!a.show_feed, "f on the feed hides the panel, as it always did");
+        a.choose_tab(&l, Tab::Recap, h, true);
+        assert!(a.show_feed && a.panel_tab(&l) == Tab::Recap, "another tab's key brings it back on that tab");
+        a.choose_tab(&l, Tab::Peek, 20, true);
+        assert!(a.message().is_some_and(|m| m.contains("rows")), "too short says why");
+    }
+
+    #[test]
+    fn a_peek_is_asked_for_once_per_agent_state_and_only_for_a_card_that_needs_you() {
+        let (mut a, l, h) = inspecting();
+        a.select(&l, at(&l, "Lint cleanup"));
+        let (tab, key, stamp) = a.wanted(&l, h).expect("asks for the prompt");
+        assert_eq!(tab, Tab::Peek);
+        assert_eq!(a.wanted(&l, h), None, "not twice while in flight");
+        a.got(tab, key.clone(), stamp.clone(), Ok(Inspect::Peek(Peek { found: true, ..Peek::default() })));
+        assert_eq!(a.wanted(&l, h), None, "not again for the same state");
+        assert!(matches!(a.panel(&l).body, Body::Peek(ref p) if p.found));
+
+        // The agent moves on: same pane, new state stamp.
+        let mut agents = a.agents.clone();
+        agents.iter_mut().find(|x| x.key == key).unwrap().state_since = Some(42);
+        a.set_agents(agents, 118);
+        assert!(a.wanted(&l, h).is_some(), "a new state reads it again");
+        assert!(matches!(a.panel(&l).body, Body::Peek(_)), "the old answer stays up meanwhile");
+
+        a.choose_tab(&l, Tab::Peek, h, false);
+        a.select(&l, at(&l, "Orchestrator"));
+        a.choose_tab(&l, Tab::Peek, h, false);
+        assert_eq!(a.wanted(&l, h), None, "a working card has no prompt to read");
+        assert!(matches!(a.panel(&l).body, Body::NotWaiting));
+    }
+
+    #[test]
+    fn nothing_is_asked_without_a_daemon_or_for_a_subagent() {
+        let (mut a, l, h) = inspecting();
+        let sub = l.nodes.iter().position(|n| n.kind == Kind::Subagent).unwrap();
+        a.select(&l, sub);
+        assert_eq!(a.wanted(&l, h), None);
+        assert!(matches!(a.panel(&l).body, Body::Subagent { ref parent } if !parent.is_empty()));
+        a.inspect_live = false;
+        a.select(&l, at(&l, "Orchestrator"));
+        assert_eq!(a.wanted(&l, h), None);
+        assert!(matches!(a.panel(&l).body, Body::NoDaemon));
+    }
+
+    #[test]
+    fn a_failed_read_shows_and_is_not_retried_until_the_agent_changes() {
+        let (mut a, l, h) = inspecting();
+        a.select(&l, at(&l, "Orchestrator"));
+        let (tab, key, stamp) = a.wanted(&l, h).unwrap();
+        a.got(tab, key, stamp, Err("tuios agent-log failed: no such window".into()));
+        assert!(matches!(a.panel(&l).body, Body::Failed(ref e) if e.contains("no such window")));
+        assert_eq!(a.wanted(&l, h), None);
+        a.forget_inspect();
+        assert!(a.wanted(&l, h).is_some(), "r reads it again");
+    }
+
+    #[test]
+    fn a_recap_is_shortened_for_the_panel() {
+        let (mut a, l, h) = inspecting();
+        a.now_ns = 10 * 60 * SECOND;
+        a.select(&l, at(&l, "Orchestrator"));
+        let (tab, key, stamp) = a.wanted(&l, h).unwrap();
+        let r = Recap {
+            turns: 3,
+            commands: 9,
+            files: vec!["/w/app/src/a.ts".into(), "/w/app/src/b.ts".into()],
+            files_total: 5,
+            folder: "/w/app".into(),
+            last_said: None,
+            test: Some(crate::agents::inspect::TestRun { cmdline: "npm test".into(), ok: false, at: 8 * 60 * SECOND }),
+        };
+        a.got(tab, key, stamp, Ok(Inspect::Recap(r)));
+        let Body::Recap(v) = a.panel(&l).body else { panic!("no recap") };
+        assert_eq!(v.files, "a.ts, b.ts +3 more");
+        assert_eq!(v.test, Some(("npm test".into(), false, "2m ago".into())));
+        assert!(v.last_said.is_none() && !v.empty);
+    }
+
+    #[test]
+    fn waits_are_measured_from_when_the_state_began() {
+        let (mut a, _, _) = inspecting();
+        let mut agents = a.agents.clone();
+        let lint = agents.iter_mut().find(|x| x.name == "Lint cleanup").unwrap();
+        lint.state_since = Some(100 * SECOND);
+        a.set_agents(agents, 118);
+        a.now_ns = 100 * SECOND + 252 * SECOND;
+        a.show_sidebar = true;
+        let l = a.layout(118);
+        let lint = at(&l, "Lint cleanup");
+        assert_eq!(a.sidebar(&l, 200).waits.get(&lint).map(String::as_str), Some("4m"));
+        a.select(&l, lint);
+        assert_eq!(a.panel(&l).wait.as_deref(), Some("4m 12s"));
+        assert_eq!(wait_text(2 * 3600 * SECOND + 5 * 60 * SECOND, true), "2h 5m");
+        assert_eq!(wait_text(42 * SECOND, false), "42s");
+    }
+
+    #[test]
+    fn clicks_on_the_strip_pick_a_tab_and_the_peek_jump_jumps() {
+        let (mut a, l, h) = inspecting();
+        let size = (118, h);
+        let top = render::feed_top(h);
+        let (_, x0, _) = render::tab_spans()[2];
+        a.click(&l, x0 + 1, top, size);
+        assert_eq!(a.panel_tab(&l), Tab::Recap);
+        a.select(&l, at(&l, "Lint cleanup"));
+        assert_eq!(a.panel_tab(&l), Tab::Peek);
+        let jump = a.click(&l, 118 - 4, top + FEED_ROWS - 1, size);
+        assert!(matches!(jump, Action::Jump(ref k) if *k == l.nodes[at(&l, "Lint cleanup")].key));
     }
 
     fn title(a: &App, l: &Layout) -> String {
@@ -882,9 +1380,12 @@ mod tests {
     fn detail_names_the_parent_and_counts() {
         let (mut a, l) = app();
         a.select(&l, at(&l, "Migration review"));
-        let (head, info) = a.detail(&l).unwrap();
-        assert!(head.contains("Migration review") && head.contains("idle"));
-        assert!(info.contains("parent Schema migration") && info.contains("alpha"));
+        let d = a.detail(&l).unwrap();
+        assert!(d.title == "Migration review" && d.state.label() == "idle" && !d.subagent);
+        let field = |k: &str| d.fields.iter().find(|(l, _)| *l == k).map(|(_, v)| v.as_str());
+        assert_eq!(field("parent"), Some("Schema migration"));
+        assert_eq!(field("session"), Some("alpha"));
+        assert_eq!(field("children"), Some("0"));
     }
 
     const RING: &str = include_str!("../../tests/ring_fixture.json");
@@ -1012,7 +1513,7 @@ mod tests {
         let view = render::View { feed: Some(&feed), ..render::View::plain("hint") };
         render::draw(&mut buf, area, &l, &view);
         let t = render::to_text(&buf);
-        assert!(t.contains("RECENT INTERACTION") && t.contains("Orchestrator → Login redirect fix"), "{t}");
+        assert!(t.contains(" f FEED ") && t.contains("Orchestrator → Login redirect fix"), "{t}");
         assert!(t.contains("claimed") && t.contains("(gone)") && t.contains("→ you"), "{t}");
         assert!(!t.contains("SECRET"), "a message body reached the screen");
         assert!(!format!("{:?}", a.interactions()).contains("SECRET"));
